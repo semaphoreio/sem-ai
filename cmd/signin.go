@@ -324,13 +324,14 @@ func finishSignin(tok *tokenResp, host, orgName, orgHost string, orgc *http.Clie
 	if tok.Host != "" {
 		// The server-supplied host becomes a context name and config key, so it
 		// is validated like every user-supplied host.
-		// It must also stay on the deployment the user signed in to: org
-		// contexts are derived from it, so a host on another domain could
-		// steer the token into contexts of that domain.
+		// It must also be the account host of the deployment the user signed
+		// in to: the account context is written there and org contexts are
+		// derived from it, so any other host (another domain, or a sibling org
+		// host) could overwrite a context the user already has.
 		if err := validateHost("host returned by the server", tok.Host); err != nil {
-			fmt.Fprintf(w, "Ignoring %s; saving the token for %q.\n", err, host)
-		} else if domainFromAccountHost(tok.Host) != domainFromAccountHost(host) {
-			fmt.Fprintf(w, "Ignoring the host returned by the server (%q is not on the domain of %q); saving the token for %q.\n", tok.Host, host, host)
+			fmt.Fprintf(w, "Ignoring the host returned by the server (%s); saving the token for %q.\n", err, host)
+		} else if tok.Host != host && tok.Host != "me."+domainFromAccountHost(host) {
+			fmt.Fprintf(w, "Ignoring the host returned by the server (%q is not the account host for %q); saving the token for %q.\n", tok.Host, host, host)
 		} else {
 			saveHost = tok.Host
 		}
@@ -751,7 +752,6 @@ func finishAccountSignin(accountHost, token, tokenAction string, w io.Writer) er
 		active = mostRecentOrg(orgs)
 	}
 
-	dead := &tokenProbe{results: map[string]bool{}}
 	written := make([]map[string]string, 0, len(orgs))
 	var activeHost, activeName string
 
@@ -770,7 +770,7 @@ func finishAccountSignin(accountHost, token, tokenAction string, w io.Writer) er
 		// The token is only ever sent to the host it is already stored for, and
 		// a context pointing at another host is kept without asking anyone.
 		foreign := stored != "" && stored != token
-		keep := foreign && (storedHost != host || !dead.isDead(host, stored))
+		keep := foreign && (storedHost != host || !probeTokenRejected(host, stored))
 		var err error
 		if keep {
 			fmt.Fprintf(w, "Kept the existing token in context %q (the server still accepts it, or it could not be checked); replace it with `sem-ai connect %s <token>` if needed.\n", name, host)
@@ -834,28 +834,12 @@ var orgUsernameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 // short timeout. A variable so tests can swap the transport.
 var probeHTTPClient = &http.Client{Timeout: 10 * time.Second}
 
-// tokenProbe answers whether a stored org token has been revoked, asking the
-// org host the token is stored for, once per host and token.
-type tokenProbe struct {
-	results map[string]bool
-}
-
-// isDead reports true only when host rejects the token with HTTP 401. Any
-// other answer, including a transport error, counts as alive, so an
+// probeTokenRejected reports true only when host rejects the token with HTTP
+// 401. Any other answer, including a transport error, counts as alive, so an
 // unreachable server never causes a token to be overwritten. host must be the
 // host the token is already stored for: the token is never sent anywhere else.
 // The server may still accept a revoked token for a few minutes (it caches
 // authentication), in which case the token is kept until the next sign-in.
-func (p *tokenProbe) isDead(host, token string) bool {
-	key := host + "\x00" + token
-	if dead, ok := p.results[key]; ok {
-		return dead
-	}
-	dead := probeTokenRejected(host, token)
-	p.results[key] = dead
-	return dead
-}
-
 func probeTokenRejected(host, token string) bool {
 	req, err := http.NewRequest("GET", "https://"+host+"/api/v1alpha/organizations", nil)
 	if err != nil {
