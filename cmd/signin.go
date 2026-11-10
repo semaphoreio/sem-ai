@@ -316,7 +316,13 @@ is then made active.`,
 func finishSignin(tok *tokenResp, host, orgName, orgHost string, orgc *http.Client, orgBaseURL string, w io.Writer) error {
 	saveHost := host
 	if tok.Host != "" {
-		saveHost = tok.Host
+		// The server-supplied host becomes a context name and config key, so it
+		// is validated like every user-supplied host.
+		if err := validateHost("host returned by the server", tok.Host); err != nil {
+			fmt.Fprintf(w, "Ignoring %s; saving the token for %q.\n", err, host)
+		} else {
+			saveHost = tok.Host
+		}
 	}
 
 	// No org requested: save the account token, then discover the organizations
@@ -705,12 +711,6 @@ func finishAccountSignin(accountHost, token, tokenAction string, w io.Writer) er
 	}
 	orgs = valid
 
-	// The account token stored before this sign-in. An org context holding it
-	// was written by a previous sign-in and is safe to refresh; any other token
-	// there (a service account, a token added with `connect`) belongs to the
-	// user and must not be overwritten.
-	prevAccountToken := viper.GetString(fmt.Sprintf("contexts.%s.auth.token", contextNameForHost(accountHost)))
-
 	// Keep the account context in the file (not active) as the token's home,
 	// mirroring the --org create path; the chosen org context is activated below.
 	if _, err := writeContext(accountHost, token, false); err != nil {
@@ -736,6 +736,7 @@ func finishAccountSignin(accountHost, token, tokenAction string, w io.Writer) er
 		active = mostRecentOrg(orgs)
 	}
 
+	dead := &tokenProbe{host: accountHost, results: map[string]bool{}}
 	written := make([]map[string]string, 0, len(orgs))
 	var activeHost, activeName string
 
@@ -746,7 +747,11 @@ func finishAccountSignin(accountHost, token, tokenAction string, w io.Writer) er
 		makeActive := autoActivate && o.Username == active.Username
 		name := contextNameForHost(host)
 		stored := viper.GetString(fmt.Sprintf("contexts.%s.auth.token", name))
-		keep := stored != "" && stored != token && stored != prevAccountToken
+		// A different token already stored here is replaced only when the
+		// server rejects it: a token revoked by an earlier sign-in (even one
+		// whose org listing failed) is refreshed, while a live token (a service
+		// account, a token added with `connect`, another user's sign-in) is kept.
+		keep := stored != "" && stored != token && !dead.isDead(stored)
 		var err error
 		if keep {
 			fmt.Fprintf(w, "Kept the existing token in context %q (it is not from a previous sign-in); replace it with `sem-ai connect %s <token>` if needed.\n", name, host)
@@ -796,6 +801,26 @@ func finishAccountSignin(accountHost, token, tokenAction string, w io.Writer) er
 	}
 	output.Result(res)
 	return nil
+}
+
+// tokenProbe answers whether a stored token has been revoked, asking the
+// account host once per distinct token.
+type tokenProbe struct {
+	host    string
+	results map[string]bool
+}
+
+// isDead reports true only when the server rejects the token with HTTP 401.
+// Any other answer, including a transport error, counts as alive, so an
+// unreachable server never causes a token to be overwritten.
+func (p *tokenProbe) isDead(token string) bool {
+	if dead, ok := p.results[token]; ok {
+		return dead
+	}
+	resp, err := client.NewWithConfig(token, p.host).List("organizations")
+	dead := err == nil && resp.StatusCode == http.StatusUnauthorized
+	p.results[token] = dead
+	return dead
 }
 
 // listUserOrgs fetches the authenticated user's organizations from the
