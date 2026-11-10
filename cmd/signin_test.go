@@ -897,7 +897,7 @@ func TestFinishSignin_RotatedSkipsOrg(t *testing.T) {
 	}
 }
 
-// ── finishSignin: no --org populates org contexts ────────────────────────────
+// --- finishSignin: no --org populates org contexts ---
 
 // newOrgListServer serves GET /api/v1alpha/organizations with a fixed
 // status/body and records the last request's method, path, and auth header.
@@ -1685,5 +1685,65 @@ func TestFinishSignin_ServerHostOnOtherDomainIgnored(t *testing.T) {
 	}
 	if !strings.Contains(note.String(), "Ignoring the host returned by the server") {
 		t.Errorf("expected an ignored-host note, got: %q", note.String())
+	}
+}
+
+// TestFinishSignin_ServerHostMustBeTheAccountHost: a host in the token response
+// is used only when it is the requested host or that deployment's me. host. A
+// sibling org host is ignored, so it cannot overwrite that org's context.
+func TestFinishSignin_ServerHostMustBeTheAccountHost(t *testing.T) {
+	t.Run("sibling org host is ignored", func(t *testing.T) {
+		setupConfig(t)
+		if _, err := writeContext("acme.example.com", "VICTIM", true); err != nil {
+			t.Fatal(err)
+		}
+		newTokenOrgServer(t, `[]`, live("ATK"))
+		var note strings.Builder
+		tok := &tokenResp{Token: "ATK", TokenAction: "rotated", Host: "acme.example.com"}
+		if err := finishSignin(tok, "me.example.com", "", "", nil, "", &note); err != nil {
+			t.Fatalf("finishSignin: %v", err)
+		}
+		assertTokens(t, map[string]string{"acme_example_com": "VICTIM", "me_example_com": "ATK"})
+		if !strings.Contains(note.String(), "is not the account host") {
+			t.Errorf("expected an ignored-host note, got: %q", note.String())
+		}
+	})
+
+	for _, tc := range []struct{ requested, returned string }{
+		{"me.example.com", "me.example.com"},
+		{"ci.example.com", "me.example.com"},
+	} {
+		t.Run("accepts "+tc.returned+" for "+tc.requested, func(t *testing.T) {
+			setupConfig(t)
+			newTokenOrgServer(t, `[]`, live("T1"))
+			var note strings.Builder
+			tok := &tokenResp{Token: "T1", TokenAction: "minted", Host: tc.returned}
+			if err := finishSignin(tok, tc.requested, "", "", nil, "", &note); err != nil {
+				t.Fatalf("finishSignin: %v", err)
+			}
+			assertTokens(t, map[string]string{"me_example_com": "T1"})
+			if strings.Contains(note.String(), "Ignoring") {
+				t.Errorf("unexpected ignored-host note: %q", note.String())
+			}
+		})
+	}
+}
+
+// TestFinishSignin_SameTokenIsNotProbed: a context already holding the new
+// token is rewritten as is, with no probe and no kept-token note.
+func TestFinishSignin_SameTokenIsNotProbed(t *testing.T) {
+	setupConfig(t)
+	if _, err := writeContext("acme.example.com", "T1", false); err != nil {
+		t.Fatal(err)
+	}
+	srv := newTokenOrgServer(t, acmeOrgList, live("T1"))
+	note := signinStep(t, "T1", "rotated", "", "")
+
+	if got := srv.probesFor("T1"); len(got) != 0 {
+		t.Errorf("T1 probed at %v, want no probe", got)
+	}
+	assertTokens(t, map[string]string{"acme_example_com": "T1"})
+	if strings.Contains(note, "Kept the existing token") || strings.Contains(note, "Replaced the token") {
+		t.Errorf("unexpected token note: %q", note)
 	}
 }
