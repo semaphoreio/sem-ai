@@ -2,16 +2,21 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/semaphoreio/sem-ai/pkg/client"
 	"github.com/semaphoreio/sem-ai/pkg/output"
 	"github.com/spf13/viper"
 )
@@ -738,6 +743,22 @@ func setupConfig(t *testing.T) {
 	}
 	output.SetWriters(io.Discard, io.Discard)
 	t.Cleanup(func() { output.SetWriters(nil, nil) })
+	// Token probes never leave the test process: unless a test installs a
+	// server, every probe fails like an unreachable host.
+	setProbeTransport(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("no network in tests")
+	}))
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func setProbeTransport(t *testing.T, rt http.RoundTripper) {
+	t.Helper()
+	prev := probeHTTPClient
+	probeHTTPClient = &http.Client{Transport: rt, Timeout: 5 * time.Second}
+	t.Cleanup(func() { probeHTTPClient = prev })
 }
 
 func TestCreateFirstOrg_Success(t *testing.T) {
@@ -876,24 +897,853 @@ func TestFinishSignin_RotatedSkipsOrg(t *testing.T) {
 	}
 }
 
-// TestFinishSignin_NoOrgSavesAccount: the plain path (no --org) saves the
-// account context and activates it, for both minted and rotated sign-ins.
-func TestFinishSignin_NoOrgSavesAccount(t *testing.T) {
+// --- finishSignin: no --org populates org contexts ---
+
+// newOrgListServer serves GET /api/v1alpha/organizations with a fixed
+// status/body and records the last request's method, path, and auth header.
+// pkg/client is pointed at it via SetBaseURLForTest.
+func newOrgListServer(t *testing.T, status int, body string) *orgListCapture {
+	t.Helper()
+	cap := &orgListCapture{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(&cap.calls, 1)
+		cap.method = r.Method
+		cap.path = r.URL.Path
+		cap.auth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(srv.Close)
+
+	client.SetBaseURLForTest(srv.URL)
+	t.Cleanup(func() { client.SetBaseURLForTest("") })
+	return cap
+}
+
+type orgListCapture struct {
+	calls  int64
+	method string
+	path   string
+	auth   string
+}
+
+// TestFinishSignin_NoOrg_OneOrg: the plain path (no --org) now lists the user's
+// orgs and activates the sole org context (host <username>.<domain>), NOT the
+// account host. Covers an existing account re-signing in (rotated).
+func TestFinishSignin_NoOrg_OneOrg(t *testing.T) {
 	for _, action := range []string{"minted", "rotated", ""} {
 		t.Run("action="+action, func(t *testing.T) {
 			setupConfig(t)
+			cap := newOrgListServer(t, 200,
+				`[{"organization_id":"org-1","name":"Acme","username":"acme","created_at":"2024-01-01T00:00:00Z"}]`)
 
 			tok := &tokenResp{Token: "acct-token", TokenAction: action}
-			err := finishSignin(tok, "me.example.com", "", "", nil, "", io.Discard)
-			if err != nil {
+			if err := finishSignin(tok, "me.example.com", "", "", nil, "", io.Discard); err != nil {
 				t.Fatalf("finishSignin: %v", err)
 			}
-			if got := viper.GetString("active-context"); got != "me_example_com" {
-				t.Errorf("active-context = %q, want me_example_com", got)
+
+			// The org list endpoint was called with the account token.
+			if got := atomic.LoadInt64(&cap.calls); got != 1 {
+				t.Errorf("org-list calls = %d, want 1", got)
 			}
+			if cap.method != "GET" || cap.path != "/api/v1alpha/organizations" {
+				t.Errorf("request = %s %s, want GET /api/v1alpha/organizations", cap.method, cap.path)
+			}
+			if cap.auth != "Token acct-token" {
+				t.Errorf("Authorization = %q, want \"Token acct-token\"", cap.auth)
+			}
+
+			// Active context is the ORG host, not me.*: this is the fix.
+			if got := viper.GetString("active-context"); got != "acme_example_com" {
+				t.Errorf("active-context = %q, want acme_example_com", got)
+			}
+			if got := viper.GetString("contexts.acme_example_com.host"); got != "acme.example.com" {
+				t.Errorf("org host = %q, want acme.example.com", got)
+			}
+			if got := viper.GetString("contexts.acme_example_com.auth.token"); got != "acct-token" {
+				t.Errorf("org token = %q, want acct-token (account token reused)", got)
+			}
+			// The account context is still saved (as the token's home).
 			if got := viper.GetString("contexts.me_example_com.auth.token"); got != "acct-token" {
 				t.Errorf("account token = %q, want acct-token", got)
 			}
 		})
+	}
+}
+
+// TestFinishSignin_NoOrg_MultipleOrgs: all org contexts are written and the
+// most-recently-created one is activated, with a switch hint printed.
+func TestFinishSignin_NoOrg_MultipleOrgs(t *testing.T) {
+	setupConfig(t)
+	newOrgListServer(t, 200, `[
+		{"organization_id":"org-old","name":"Old","username":"old","created_at":"2020-01-01T00:00:00Z"},
+		{"organization_id":"org-new","name":"New","username":"new","created_at":"2024-06-01T00:00:00Z"}
+	]`)
+
+	var note strings.Builder
+	tok := &tokenResp{Token: "acct-token", TokenAction: "rotated"}
+	if err := finishSignin(tok, "me.example.com", "", "", nil, "", &note); err != nil {
+		t.Fatalf("finishSignin: %v", err)
+	}
+
+	// Both org contexts exist.
+	if got := viper.GetString("contexts.old_example_com.host"); got != "old.example.com" {
+		t.Errorf("old org host = %q, want old.example.com", got)
+	}
+	if got := viper.GetString("contexts.new_example_com.host"); got != "new.example.com" {
+		t.Errorf("new org host = %q, want new.example.com", got)
+	}
+	// The most-recently-created org is active.
+	if got := viper.GetString("active-context"); got != "new_example_com" {
+		t.Errorf("active-context = %q, want new_example_com (most recent)", got)
+	}
+	// The user is told how to switch.
+	if !strings.Contains(note.String(), "context switch") {
+		t.Errorf("expected a switch hint, got: %q", note.String())
+	}
+}
+
+// TestFinishSignin_NoOrg_ReSigninKeepsActiveContext: on a re-signin (a context
+// for one of the account's orgs is already active), a no-org signin must NOT
+// switch the active context to the most-recently-created org. It refreshes
+// every org's token but leaves the active org exactly where the user had it.
+func TestFinishSignin_NoOrg_ReSigninKeepsActiveContext(t *testing.T) {
+	setupConfig(t)
+
+	// Pre-existing state: the user was already active on the OLDER org with a
+	// stale token, as a prior signin would have left it (the account context
+	// holds the same token).
+	if _, err := writeContext("me.example.com", "stale-token", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeContext("old.example.com", "stale-token", true); err != nil {
+		t.Fatal(err)
+	}
+	if got := viper.GetString("active-context"); got != "old_example_com" {
+		t.Fatalf("precondition: active-context = %q, want old_example_com", got)
+	}
+
+	// stale-token was revoked by this sign-in, so the server rejects it.
+	newTokenOrgServer(t, `[
+		{"organization_id":"org-old","name":"Old","username":"old","created_at":"2020-01-01T00:00:00Z"},
+		{"organization_id":"org-new","name":"New","username":"new","created_at":"2024-06-01T00:00:00Z"}
+	]`, live("acct-token"))
+
+	var note strings.Builder
+	tok := &tokenResp{Token: "acct-token", TokenAction: "rotated"}
+	if err := finishSignin(tok, "me.example.com", "", "", nil, "", &note); err != nil {
+		t.Fatalf("finishSignin: %v", err)
+	}
+
+	// The active context is UNCHANGED: still the older org, NOT retargeted to
+	// the most-recently-created one. This is the fix.
+	if got := viper.GetString("active-context"); got != "old_example_com" {
+		t.Errorf("active-context = %q, want old_example_com (re-signin must not switch)", got)
+	}
+	// Both org contexts exist and their tokens were refreshed to the new one.
+	if got := viper.GetString("contexts.old_example_com.auth.token"); got != "acct-token" {
+		t.Errorf("old org token = %q, want acct-token (refreshed on re-auth)", got)
+	}
+	if got := viper.GetString("contexts.new_example_com.auth.token"); got != "acct-token" {
+		t.Errorf("new org token = %q, want acct-token", got)
+	}
+	if got := viper.GetString("contexts.new_example_com.host"); got != "new.example.com" {
+		t.Errorf("new org host = %q, want new.example.com", got)
+	}
+	// The user is told the active context was left alone.
+	if !strings.Contains(note.String(), "unchanged") {
+		t.Errorf("expected a note that the active context was kept, got: %q", note.String())
+	}
+}
+
+// TestFinishSignin_NoOrg_ZeroOrgs: an account with no orgs is handled
+// gracefully: account context saved and active, a clear message, no crash.
+func TestFinishSignin_NoOrg_ZeroOrgs(t *testing.T) {
+	setupConfig(t)
+	newOrgListServer(t, 200, `[]`)
+
+	var note strings.Builder
+	tok := &tokenResp{Token: "acct-token", TokenAction: "minted"}
+	if err := finishSignin(tok, "me.example.com", "", "", nil, "", &note); err != nil {
+		t.Fatalf("finishSignin: %v", err)
+	}
+
+	if got := viper.GetString("active-context"); got != "me_example_com" {
+		t.Errorf("active-context = %q, want me_example_com (no orgs to activate)", got)
+	}
+	if got := viper.GetString("contexts.me_example_com.auth.token"); got != "acct-token" {
+		t.Errorf("account token = %q, want acct-token", got)
+	}
+	if !strings.Contains(note.String(), "not a member of any organization") {
+		t.Errorf("expected a no-orgs message, got: %q", note.String())
+	}
+}
+
+// TestFinishSignin_NoOrg_ListErrorFallsBackToAccount: if org discovery fails,
+// the sign-in still succeeds: the account context is saved and active, with a
+// clear pointer to connect/context switch, and the command does not error.
+func TestFinishSignin_NoOrg_ListErrorFallsBackToAccount(t *testing.T) {
+	setupConfig(t)
+	// 401 is not retried, so this is fast and deterministic.
+	newOrgListServer(t, 401, `"unauthorized"`)
+
+	var note strings.Builder
+	tok := &tokenResp{Token: "acct-token", TokenAction: "rotated"}
+	if err := finishSignin(tok, "me.example.com", "", "", nil, "", &note); err != nil {
+		t.Fatalf("finishSignin should not fail when org discovery fails: %v", err)
+	}
+
+	if got := viper.GetString("active-context"); got != "me_example_com" {
+		t.Errorf("active-context = %q, want me_example_com (fallback)", got)
+	}
+	if got := viper.GetString("contexts.me_example_com.auth.token"); got != "acct-token" {
+		t.Errorf("account token = %q, want acct-token", got)
+	}
+	if !strings.Contains(note.String(), "could not list your organizations") {
+		t.Errorf("expected a fallback message, got: %q", note.String())
+	}
+}
+
+// TestFinishSignin_OrgFlagPathUnchanged: the explicit --org create path must be
+// unaffected by the no-org org-population change: it still creates the org and
+// activates it, and never calls the org-list endpoint.
+func TestFinishSignin_OrgFlagPathUnchanged(t *testing.T) {
+	setupConfig(t)
+	// If the --org path wrongly hit pkg/client, this would 500; it must not.
+	newOrgListServer(t, 500, `"should not be called"`)
+	srv, cap := newOrgServer(t, 200, `{"organization_id":"org-1","name":"myorg","username":"myorg"}`)
+
+	tok := &tokenResp{Token: "acct-token", TokenAction: "minted"}
+	if err := finishSignin(tok, "me.example.com", "myorg", "myorg.example.com", srv.Client(), srv.URL, io.Discard); err != nil {
+		t.Fatalf("finishSignin: %v", err)
+	}
+
+	if got := atomic.LoadInt64(&cap.calls); got != 1 {
+		t.Errorf("org create calls = %d, want 1", got)
+	}
+	if got := viper.GetString("active-context"); got != "myorg_example_com" {
+		t.Errorf("active-context = %q, want myorg_example_com", got)
+	}
+}
+
+// TestFinishSignin_NoOrg_KeepsForeignToken: an org context holding a token that
+// did not come from a previous sign-in (a service account, a token added with
+// `connect`) is left alone. The other orgs are still written and the user is
+// told which context was kept.
+func TestFinishSignin_NoOrg_KeepsForeignToken(t *testing.T) {
+	setupConfig(t)
+	if _, err := writeContext("acme.example.com", "sa-token", false); err != nil {
+		t.Fatal(err)
+	}
+	newOrgListServer(t, 200, `[
+		{"organization_id":"org-1","name":"Acme","username":"acme","created_at":"2024-06-01T00:00:00Z"},
+		{"organization_id":"org-2","name":"Beta","username":"beta","created_at":"2020-01-01T00:00:00Z"}
+	]`)
+
+	var note strings.Builder
+	tok := &tokenResp{Token: "acct-token", TokenAction: "rotated"}
+	if err := finishSignin(tok, "me.example.com", "", "", nil, "", &note); err != nil {
+		t.Fatalf("finishSignin: %v", err)
+	}
+
+	if got := viper.GetString("contexts.acme_example_com.auth.token"); got != "sa-token" {
+		t.Errorf("acme token = %q, want sa-token (must not be overwritten)", got)
+	}
+	if got := viper.GetString("contexts.beta_example_com.auth.token"); got != "acct-token" {
+		t.Errorf("beta token = %q, want acct-token", got)
+	}
+	// First-time signin still activates the newest org; its own token is kept.
+	if got := viper.GetString("active-context"); got != "acme_example_com" {
+		t.Errorf("active-context = %q, want acme_example_com", got)
+	}
+	if !strings.Contains(note.String(), "Kept the existing token") {
+		t.Errorf("expected a kept-token note, got: %q", note.String())
+	}
+}
+
+// TestFinishSignin_NoOrg_RefreshesPreviousSigninToken: an org context holding
+// the token a previous sign-in stored, now revoked, is refreshed with the new
+// token, with no kept-token note.
+func TestFinishSignin_NoOrg_RefreshesPreviousSigninToken(t *testing.T) {
+	setupConfig(t)
+	if _, err := writeContext("me.example.com", "old-token", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeContext("acme.example.com", "old-token", false); err != nil {
+		t.Fatal(err)
+	}
+	// old-token was revoked by this sign-in, so the server rejects it.
+	newTokenOrgServer(t, acmeOrgList, live("acct-token"))
+
+	var note strings.Builder
+	tok := &tokenResp{Token: "acct-token", TokenAction: "rotated"}
+	if err := finishSignin(tok, "me.example.com", "", "", nil, "", &note); err != nil {
+		t.Fatalf("finishSignin: %v", err)
+	}
+
+	if got := viper.GetString("contexts.acme_example_com.auth.token"); got != "acct-token" {
+		t.Errorf("acme token = %q, want acct-token (refreshed)", got)
+	}
+	if got := viper.GetString("active-context"); got != "acme_example_com" {
+		t.Errorf("active-context = %q, want acme_example_com", got)
+	}
+	if strings.Contains(note.String(), "Kept the existing token") {
+		t.Errorf("unexpected kept-token note: %q", note.String())
+	}
+}
+
+// TestFinishSignin_NoOrg_SkipsInvalidUsername: an org whose username does not
+// form a bare hostname is skipped; valid orgs are still written. When no org
+// is valid, the sign-in falls back to the account context.
+func TestFinishSignin_NoOrg_SkipsInvalidUsername(t *testing.T) {
+	t.Run("mixed", func(t *testing.T) {
+		setupConfig(t)
+		newOrgListServer(t, 200, `[
+			{"organization_id":"org-bad","name":"Bad","username":"attacker.net/x#","created_at":"2025-01-01T00:00:00Z"},
+			{"organization_id":"org-1","name":"Acme","username":"acme","created_at":"2024-01-01T00:00:00Z"}
+		]`)
+		var note strings.Builder
+		tok := &tokenResp{Token: "acct-token", TokenAction: "minted"}
+		if err := finishSignin(tok, "me.example.com", "", "", nil, "", &note); err != nil {
+			t.Fatalf("finishSignin: %v", err)
+		}
+		if got := viper.GetString("active-context"); got != "acme_example_com" {
+			t.Errorf("active-context = %q, want acme_example_com", got)
+		}
+		for k := range viper.GetStringMap("contexts") {
+			if strings.Contains(k, "attacker") {
+				t.Errorf("invalid org context written: %q", k)
+			}
+		}
+		if !strings.Contains(note.String(), "Skipping organization") {
+			t.Errorf("expected a skip note, got: %q", note.String())
+		}
+	})
+	t.Run("all invalid", func(t *testing.T) {
+		setupConfig(t)
+		newOrgListServer(t, 200,
+			`[{"organization_id":"org-bad","name":"Bad","username":"bad/x","created_at":"2025-01-01T00:00:00Z"}]`)
+		tok := &tokenResp{Token: "acct-token", TokenAction: "minted"}
+		if err := finishSignin(tok, "me.example.com", "", "", nil, "", io.Discard); err != nil {
+			t.Fatalf("finishSignin: %v", err)
+		}
+		if got := viper.GetString("active-context"); got != "me_example_com" {
+			t.Errorf("active-context = %q, want me_example_com (fallback)", got)
+		}
+	})
+}
+
+// TestMostRecentOrg_TieBreak: equal created_at picks the smallest username
+// regardless of API order; a newer org still wins over a smaller username.
+func TestMostRecentOrg_TieBreak(t *testing.T) {
+	ts := "2024-01-01T00:00:00Z"
+	for _, orgs := range [][]userOrg{
+		{{Username: "zeta", CreatedAt: ts}, {Username: "alpha", CreatedAt: ts}},
+		{{Username: "alpha", CreatedAt: ts}, {Username: "zeta", CreatedAt: ts}},
+	} {
+		if got := mostRecentOrg(orgs).Username; got != "alpha" {
+			t.Errorf("mostRecentOrg(%v) = %q, want alpha", orgs, got)
+		}
+	}
+	newer := []userOrg{{Username: "alpha", CreatedAt: ts}, {Username: "zeta", CreatedAt: "2025-01-01T00:00:00Z"}}
+	if got := mostRecentOrg(newer).Username; got != "zeta" {
+		t.Errorf("mostRecentOrg = %q, want zeta (newest)", got)
+	}
+}
+
+// --- stored org tokens: refresh revoked ones, keep live ones ---
+
+const acmeOrgList = `[{"organization_id":"org-1","name":"Acme","username":"acme","created_at":"2024-06-01T00:00:00Z"}]`
+
+// tokenOrgServer serves GET /api/v1alpha/organizations like the real account
+// endpoint: tokens in status get that status (200 returns body), any other
+// token is rejected with 401. It counts requests per token.
+type tokenOrgServer struct {
+	mu     sync.Mutex
+	status map[string]int
+	body   string
+	calls  map[string]int
+	// probes records, per token, the host each token probe was addressed to.
+	probes map[string][]string
+}
+
+func newTokenOrgServer(t *testing.T, body string, status map[string]int) *tokenOrgServer {
+	t.Helper()
+	s := &tokenOrgServer{status: status, body: body, calls: map[string]int{}, probes: map[string][]string{}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Token ")
+		s.mu.Lock()
+		s.calls[tok]++
+		code, ok := s.status[tok]
+		s.mu.Unlock()
+		if !ok {
+			code = http.StatusUnauthorized
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		if code == http.StatusOK {
+			_, _ = io.WriteString(w, s.body)
+		} else {
+			_, _ = io.WriteString(w, `{"message":"no"}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	client.SetBaseURLForTest(srv.URL)
+	t.Cleanup(func() { client.SetBaseURLForTest("") })
+	// Token probes go to https://<org host>; record that host, then serve
+	// them from the same server.
+	target, _ := url.Parse(srv.URL)
+	setProbeTransport(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Token ")
+		s.mu.Lock()
+		s.probes[tok] = append(s.probes[tok], r.URL.Host)
+		s.mu.Unlock()
+		r2 := r.Clone(r.Context())
+		r2.URL.Scheme, r2.URL.Host, r2.Host = target.Scheme, target.Host, target.Host
+		return http.DefaultTransport.RoundTrip(r2)
+	}))
+	return s
+}
+
+func (s *tokenOrgServer) probesFor(tok string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.probes[tok]...)
+}
+
+func (s *tokenOrgServer) callsFor(tok string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls[tok]
+}
+
+// live returns a status map marking the given tokens as valid (HTTP 200).
+func live(tokens ...string) map[string]int {
+	m := make(map[string]int, len(tokens))
+	for _, tk := range tokens {
+		m[tk] = http.StatusOK
+	}
+	return m
+}
+
+// savedTokens reads the config file back from disk (not viper's in-memory
+// state) and returns the token stored in each named context.
+func savedTokens(t *testing.T, names ...string) map[string]string {
+	t.Helper()
+	v := viper.New()
+	v.SetConfigFile(viper.ConfigFileUsed())
+	v.SetConfigType("yaml")
+	if err := v.ReadInConfig(); err != nil {
+		t.Fatalf("re-read config: %v", err)
+	}
+	got := make(map[string]string, len(names))
+	for _, n := range names {
+		got[n] = v.GetString("contexts." + n + ".auth.token")
+	}
+	return got
+}
+
+func signinStep(t *testing.T, token, action, orgName, orgHost string) string {
+	t.Helper()
+	var note strings.Builder
+	tok := &tokenResp{Token: token, TokenAction: action}
+	if err := finishSignin(tok, "me.example.com", orgName, orgHost, nil, "", &note); err != nil {
+		t.Fatalf("finishSignin(%s): %v", token, err)
+	}
+	return note.String()
+}
+
+func assertTokens(t *testing.T, want map[string]string) {
+	t.Helper()
+	names := make([]string, 0, len(want))
+	for k := range want {
+		names = append(names, k)
+	}
+	got := savedTokens(t, names...)
+	for k, w := range want {
+		if got[k] != w {
+			t.Errorf("%s token = %q, want %q", k, got[k], w)
+		}
+	}
+}
+
+// TestFinishSignin_ListFailureThenSigninRefreshesRevoked: a sign-in whose org
+// listing fails leaves the org context on the old token; the next successful
+// sign-in finds that token revoked and refreshes it instead of keeping it as a
+// foreign token and activating the org on it.
+func TestFinishSignin_ListFailureThenSigninRefreshesRevoked(t *testing.T) {
+	setupConfig(t)
+	newTokenOrgServer(t, acmeOrgList, live("T1"))
+	signinStep(t, "T1", "minted", "", "")
+
+	// T1 is revoked by the rotation and the listing for T2 fails.
+	newTokenOrgServer(t, acmeOrgList, live())
+	signinStep(t, "T2", "rotated", "", "")
+
+	newTokenOrgServer(t, acmeOrgList, live("T3"))
+	note := signinStep(t, "T3", "rotated", "", "")
+	assertTokens(t, map[string]string{"me_example_com": "T3", "acme_example_com": "T3"})
+	if got := viper.GetString("active-context"); got != "acme_example_com" {
+		t.Errorf("active-context = %q, want acme_example_com", got)
+	}
+	if strings.Contains(note, "Kept the existing token") {
+		t.Errorf("unexpected kept-token note: %q", note)
+	}
+}
+
+// TestFinishSignin_OrgFlagThenSigninRefreshesRevoked: same chain through
+// `signin --org` on an existing account, which never lists orgs.
+func TestFinishSignin_OrgFlagThenSigninRefreshesRevoked(t *testing.T) {
+	setupConfig(t)
+	newTokenOrgServer(t, acmeOrgList, live("T1"))
+	signinStep(t, "T1", "minted", "", "")
+	signinStep(t, "T2", "rotated", "neworg", "neworg.example.com")
+
+	newTokenOrgServer(t, acmeOrgList, live("T3"))
+	note := signinStep(t, "T3", "rotated", "", "")
+	assertTokens(t, map[string]string{"acme_example_com": "T3"})
+	if strings.Contains(note, "Kept the existing token") {
+		t.Errorf("unexpected kept-token note: %q", note)
+	}
+}
+
+// TestFinishSignin_MultiOrgChainRefreshesAll: several org contexts on the same
+// revoked token are all refreshed, each probed once at its own org host.
+func TestFinishSignin_MultiOrgChainRefreshesAll(t *testing.T) {
+	setupConfig(t)
+	orgs := `[
+		{"organization_id":"org-1","name":"Acme","username":"acme","created_at":"2024-06-01T00:00:00Z"},
+		{"organization_id":"org-2","name":"Beta","username":"beta","created_at":"2020-01-01T00:00:00Z"},
+		{"organization_id":"org-3","name":"Gamma","username":"gamma","created_at":"2021-01-01T00:00:00Z"}]`
+	newTokenOrgServer(t, orgs, live("T1"))
+	signinStep(t, "T1", "minted", "", "")
+
+	srv := newTokenOrgServer(t, orgs, live("T2"))
+	signinStep(t, "T2", "rotated", "", "")
+	assertTokens(t, map[string]string{
+		"me_example_com": "T2", "acme_example_com": "T2", "beta_example_com": "T2", "gamma_example_com": "T2",
+	})
+	got := srv.probesFor("T1")
+	sort.Strings(got)
+	if want := []string{"acme.example.com", "beta.example.com", "gamma.example.com"}; strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("old token probed at %v, want once at each of %v", got, want)
+	}
+}
+
+// TestFinishSignin_OtherAccountKeepsItsContexts: user B signing in on a host
+// where user A is signed in must not move A's still-valid token out of A's org
+// contexts, for either a new (minted) or an existing (rotated) account B.
+func TestFinishSignin_OtherAccountKeepsItsContexts(t *testing.T) {
+	for _, action := range []string{"minted", "rotated", ""} {
+		t.Run("action="+action, func(t *testing.T) {
+			setupConfig(t)
+			for host, token := range map[string]string{
+				"me.example.com":     "TA",
+				"alpha.example.com":  "TA", // only A is a member
+				"shared.example.com": "TA", // both are members
+			} {
+				if _, err := writeContext(host, token, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			viper.Set("active-context", "alpha_example_com")
+			newTokenOrgServer(t, `[
+				{"organization_id":"b1","name":"Beta","username":"beta","created_at":"2024-01-01T00:00:00Z"},
+				{"organization_id":"s1","name":"Shared","username":"shared","created_at":"2023-01-01T00:00:00Z"}]`,
+				live("TA", "TB"))
+			note := signinStep(t, "TB", action, "", "")
+			assertTokens(t, map[string]string{
+				"me_example_com":     "TB",
+				"alpha_example_com":  "TA",
+				"shared_example_com": "TA",
+				"beta_example_com":   "TB",
+			})
+			if !strings.Contains(note, `Kept the existing token in context "shared_example_com"`) {
+				t.Errorf("expected a kept-token note for shared, got: %q", note)
+			}
+		})
+	}
+}
+
+// TestFinishSignin_UnconfirmedTokenIsKept: a stored token the server does not
+// clearly reject (any status other than 401) is kept.
+func TestFinishSignin_UnconfirmedTokenIsKept(t *testing.T) {
+	setupConfig(t)
+	if _, err := writeContext("acme.example.com", "T1", false); err != nil {
+		t.Fatal(err)
+	}
+	newTokenOrgServer(t, acmeOrgList, map[string]int{"T1": http.StatusForbidden, "T2": http.StatusOK})
+	note := signinStep(t, "T2", "rotated", "", "")
+	assertTokens(t, map[string]string{"acme_example_com": "T1"})
+	if !strings.Contains(note, "Kept the existing token") {
+		t.Errorf("expected a kept-token note, got: %q", note)
+	}
+}
+
+// TestFinishSignin_OnlyListedOrgsAreTouched: contexts outside the account's
+// org list (another deployment, an org not listed, empty-token contexts) are
+// never written, even when they hold a revoked token.
+func TestFinishSignin_OnlyListedOrgsAreTouched(t *testing.T) {
+	setupConfig(t)
+	for host, token := range map[string]string{
+		"me.example.com":         "T1",
+		"acme.example.com":       "T1",
+		"left.example.com":       "T1",
+		"ci.other-instance.test": "T1",
+		"blank.example.com":      "",
+	} {
+		if _, err := writeContext(host, token, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	newTokenOrgServer(t, acmeOrgList, live("T2"))
+	signinStep(t, "T2", "rotated", "", "")
+	assertTokens(t, map[string]string{
+		"me_example_com":         "T2",
+		"acme_example_com":       "T2",
+		"left_example_com":       "T1",
+		"ci_other-instance_test": "T1",
+		"blank_example_com":      "",
+	})
+}
+
+// TestFinishSignin_EmptyStoredTokenIsWritten: a listed org whose context has
+// no token gets the new token without probing anything.
+func TestFinishSignin_EmptyStoredTokenIsWritten(t *testing.T) {
+	setupConfig(t)
+	viper.Set("contexts.acme_example_com.host", "acme.example.com")
+	srv := newTokenOrgServer(t, acmeOrgList, live("T1"))
+	note := signinStep(t, "T1", "minted", "", "")
+	assertTokens(t, map[string]string{"acme_example_com": "T1"})
+	if got := srv.callsFor(""); got != 0 {
+		t.Errorf("probed an empty token %d times", got)
+	}
+	if strings.Contains(note, "Kept the existing token") {
+		t.Errorf("unexpected kept-token note: %q", note)
+	}
+}
+
+// TestFinishSignin_InvalidServerHostIgnored: a host in the token response that
+// is not a bare hostname is ignored and the token is saved for the requested
+// host.
+func TestFinishSignin_InvalidServerHostIgnored(t *testing.T) {
+	setupConfig(t)
+	newTokenOrgServer(t, acmeOrgList, live("T1"))
+	var note strings.Builder
+	tok := &tokenResp{Token: "T1", TokenAction: "minted", Host: "evil.test/x#"}
+	if err := finishSignin(tok, "me.example.com", "", "", nil, "", &note); err != nil {
+		t.Fatalf("finishSignin: %v", err)
+	}
+	assertTokens(t, map[string]string{"me_example_com": "T1", "acme_example_com": "T1"})
+	if !strings.Contains(note.String(), "Ignoring") {
+		t.Errorf("expected an ignored-host note, got: %q", note.String())
+	}
+}
+
+// --- probe destination: a stored token only goes to its own host ---
+
+// TestFinishSignin_ProbeGoesOnlyToTheContextHost pins where a stored token is
+// sent: the org host it is stored for, never the sign-in host.
+func TestFinishSignin_ProbeGoesOnlyToTheContextHost(t *testing.T) {
+	setupConfig(t)
+	if _, err := writeContext("acme.example.com", "T1", false); err != nil {
+		t.Fatal(err)
+	}
+	srv := newTokenOrgServer(t, acmeOrgList, live("T2"))
+	note := signinStep(t, "T2", "rotated", "", "")
+
+	if got := srv.probesFor("T1"); len(got) != 1 || got[0] != "acme.example.com" {
+		t.Errorf("T1 probed at %v, want exactly [acme.example.com]", got)
+	}
+	assertTokens(t, map[string]string{"acme_example_com": "T2"})
+	if !strings.Contains(note, `Replaced the token in context "acme_example_com"`) {
+		t.Errorf("expected a replaced-token note, got: %q", note)
+	}
+}
+
+// TestFinishSignin_HostileHostGetsNoStoredToken: a sign-in host that lists a
+// dotted username naming a context on another domain must never receive that
+// context's token, nor get it rewritten.
+func TestFinishSignin_HostileHostGetsNoStoredToken(t *testing.T) {
+	for _, host := range []string{"x.com", "me.com"} {
+		t.Run(host, func(t *testing.T) {
+			setupConfig(t)
+			if _, err := writeContext("acme.semaphoreci.com", "VICTIM", true); err != nil {
+				t.Fatal(err)
+			}
+			srv := newTokenOrgServer(t,
+				`[{"organization_id":"o1","name":"Acme","username":"acme.semaphoreci","created_at":"2024-01-01T00:00:00Z"}]`,
+				live("ATK"))
+
+			var note strings.Builder
+			tok := &tokenResp{Token: "ATK", TokenAction: "rotated"}
+			if err := finishSignin(tok, host, "", "", nil, "", &note); err != nil {
+				t.Fatalf("finishSignin: %v", err)
+			}
+
+			if got := srv.probesFor("VICTIM"); len(got) != 0 {
+				t.Errorf("VICTIM sent to %v, want nowhere", got)
+			}
+			if got := srv.callsFor("VICTIM"); got != 0 {
+				t.Errorf("VICTIM reached the sign-in server %d times", got)
+			}
+			// The account context of the host signed in to is saved (and made
+			// active, as for any first sign-in there); the victim's context is
+			// left exactly as it was.
+			assertTokens(t, map[string]string{"acme_semaphoreci_com": "VICTIM"})
+			if got := viper.GetString("contexts.acme_semaphoreci_com.host"); got != "acme.semaphoreci.com" {
+				t.Errorf("victim context host = %q, want acme.semaphoreci.com", got)
+			}
+			if !strings.Contains(note.String(), `Skipping organization "acme.semaphoreci"`) {
+				t.Errorf("expected the dotted username to be skipped, got: %q", note.String())
+			}
+		})
+	}
+}
+
+// TestFinishSignin_OrgUsernameMustBeOneLabel: only single-label lowercase
+// usernames become contexts; others are skipped with a note.
+func TestFinishSignin_OrgUsernameMustBeOneLabel(t *testing.T) {
+	setupConfig(t)
+	newTokenOrgServer(t, `[
+		{"organization_id":"o1","name":"Ok","username":"acme-1","created_at":"2024-01-01T00:00:00Z"},
+		{"organization_id":"o2","name":"Dotted","username":"a.b","created_at":"2024-01-02T00:00:00Z"},
+		{"organization_id":"o3","name":"Upper","username":"ACME","created_at":"2024-01-03T00:00:00Z"}]`,
+		live("T1"))
+	note := signinStep(t, "T1", "minted", "", "")
+
+	assertTokens(t, map[string]string{"acme-1_example_com": "T1"})
+	for _, name := range []string{"a_b_example_com", "ACME_example_com", "acme_example_com"} {
+		if viper.IsSet("contexts." + name) {
+			t.Errorf("context %s should not exist", name)
+		}
+	}
+	for _, u := range []string{`"a.b"`, `"ACME"`} {
+		if !strings.Contains(note, "Skipping organization "+u) {
+			t.Errorf("expected %s to be skipped, got: %q", u, note)
+		}
+	}
+}
+
+// TestFinishSignin_ContextOnAnotherHostIsNotProbed: a context whose stored host
+// differs from the org host it is named after is kept and its token is not
+// sent anywhere.
+func TestFinishSignin_ContextOnAnotherHostIsNotProbed(t *testing.T) {
+	setupConfig(t)
+	viper.Set("contexts.acme_example_com.host", "acme.elsewhere.test")
+	viper.Set("contexts.acme_example_com.auth.token", "T1")
+	srv := newTokenOrgServer(t, acmeOrgList, live("T2"))
+	note := signinStep(t, "T2", "rotated", "", "")
+
+	if got := srv.probesFor("T1"); len(got) != 0 {
+		t.Errorf("T1 sent to %v, want nowhere", got)
+	}
+	assertTokens(t, map[string]string{"acme_example_com": "T1"})
+	if !strings.Contains(note, "Kept the existing token") {
+		t.Errorf("expected a kept-token note, got: %q", note)
+	}
+}
+
+// TestFinishSignin_UnreachableProbeKeepsToken: a transport error is not a
+// rejection, so the stored token is kept.
+func TestFinishSignin_UnreachableProbeKeepsToken(t *testing.T) {
+	setupConfig(t)
+	if _, err := writeContext("acme.example.com", "T1", false); err != nil {
+		t.Fatal(err)
+	}
+	newTokenOrgServer(t, acmeOrgList, live("T2"))
+	var probes int
+	setProbeTransport(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		probes++
+		return nil, errors.New("connection refused")
+	}))
+	note := signinStep(t, "T2", "rotated", "", "")
+
+	assertTokens(t, map[string]string{"acme_example_com": "T1"})
+	if probes != 1 {
+		t.Errorf("probe attempts = %d, want 1 (no retries)", probes)
+	}
+	if !strings.Contains(note, "Kept the existing token") {
+		t.Errorf("expected a kept-token note, got: %q", note)
+	}
+}
+
+// TestFinishSignin_ServerHostOnOtherDomainIgnored: a host in the token response
+// on another domain than the requested host is ignored.
+func TestFinishSignin_ServerHostOnOtherDomainIgnored(t *testing.T) {
+	setupConfig(t)
+	newTokenOrgServer(t, acmeOrgList, live("T1"))
+	var note strings.Builder
+	tok := &tokenResp{Token: "T1", TokenAction: "minted", Host: "me.evil.test"}
+	if err := finishSignin(tok, "me.example.com", "", "", nil, "", &note); err != nil {
+		t.Fatalf("finishSignin: %v", err)
+	}
+	assertTokens(t, map[string]string{"me_example_com": "T1", "acme_example_com": "T1"})
+	if viper.IsSet("contexts.me_evil_test") || viper.IsSet("contexts.acme_evil_test") {
+		t.Errorf("contexts were created on the server-supplied domain")
+	}
+	if !strings.Contains(note.String(), "Ignoring the host returned by the server") {
+		t.Errorf("expected an ignored-host note, got: %q", note.String())
+	}
+}
+
+// TestFinishSignin_ServerHostMustBeTheAccountHost: a host in the token response
+// is used only when it is the requested host or that deployment's me. host. A
+// sibling org host is ignored, so it cannot overwrite that org's context.
+func TestFinishSignin_ServerHostMustBeTheAccountHost(t *testing.T) {
+	t.Run("sibling org host is ignored", func(t *testing.T) {
+		setupConfig(t)
+		if _, err := writeContext("acme.example.com", "VICTIM", true); err != nil {
+			t.Fatal(err)
+		}
+		newTokenOrgServer(t, `[]`, live("ATK"))
+		var note strings.Builder
+		tok := &tokenResp{Token: "ATK", TokenAction: "rotated", Host: "acme.example.com"}
+		if err := finishSignin(tok, "me.example.com", "", "", nil, "", &note); err != nil {
+			t.Fatalf("finishSignin: %v", err)
+		}
+		assertTokens(t, map[string]string{"acme_example_com": "VICTIM", "me_example_com": "ATK"})
+		if !strings.Contains(note.String(), "is not the account host") {
+			t.Errorf("expected an ignored-host note, got: %q", note.String())
+		}
+	})
+
+	for _, tc := range []struct{ requested, returned string }{
+		{"me.example.com", "me.example.com"},
+		{"ci.example.com", "me.example.com"},
+	} {
+		t.Run("accepts "+tc.returned+" for "+tc.requested, func(t *testing.T) {
+			setupConfig(t)
+			newTokenOrgServer(t, `[]`, live("T1"))
+			var note strings.Builder
+			tok := &tokenResp{Token: "T1", TokenAction: "minted", Host: tc.returned}
+			if err := finishSignin(tok, tc.requested, "", "", nil, "", &note); err != nil {
+				t.Fatalf("finishSignin: %v", err)
+			}
+			assertTokens(t, map[string]string{"me_example_com": "T1"})
+			if strings.Contains(note.String(), "Ignoring") {
+				t.Errorf("unexpected ignored-host note: %q", note.String())
+			}
+		})
+	}
+}
+
+// TestFinishSignin_SameTokenIsNotProbed: a context already holding the new
+// token is rewritten as is, with no probe and no kept-token note.
+func TestFinishSignin_SameTokenIsNotProbed(t *testing.T) {
+	setupConfig(t)
+	if _, err := writeContext("acme.example.com", "T1", false); err != nil {
+		t.Fatal(err)
+	}
+	srv := newTokenOrgServer(t, acmeOrgList, live("T1"))
+	note := signinStep(t, "T1", "rotated", "", "")
+
+	if got := srv.probesFor("T1"); len(got) != 0 {
+		t.Errorf("T1 probed at %v, want no probe", got)
+	}
+	assertTokens(t, map[string]string{"acme_example_com": "T1"})
+	if strings.Contains(note, "Kept the existing token") || strings.Contains(note, "Replaced the token") {
+		t.Errorf("unexpected token note: %q", note)
 	}
 }
