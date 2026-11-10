@@ -2,11 +2,14 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -740,6 +743,22 @@ func setupConfig(t *testing.T) {
 	}
 	output.SetWriters(io.Discard, io.Discard)
 	t.Cleanup(func() { output.SetWriters(nil, nil) })
+	// Token probes never leave the test process: unless a test installs a
+	// server, every probe fails like an unreachable host.
+	setProbeTransport(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("no network in tests")
+	}))
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func setProbeTransport(t *testing.T, rt http.RoundTripper) {
+	t.Helper()
+	prev := probeHTTPClient
+	probeHTTPClient = &http.Client{Transport: rt, Timeout: 5 * time.Second}
+	t.Cleanup(func() { probeHTTPClient = prev })
 }
 
 func TestCreateFirstOrg_Success(t *testing.T) {
@@ -1245,11 +1264,13 @@ type tokenOrgServer struct {
 	status map[string]int
 	body   string
 	calls  map[string]int
+	// probes records, per token, the host each token probe was addressed to.
+	probes map[string][]string
 }
 
 func newTokenOrgServer(t *testing.T, body string, status map[string]int) *tokenOrgServer {
 	t.Helper()
-	s := &tokenOrgServer{status: status, body: body, calls: map[string]int{}}
+	s := &tokenOrgServer{status: status, body: body, calls: map[string]int{}, probes: map[string][]string{}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Token ")
 		s.mu.Lock()
@@ -1270,7 +1291,25 @@ func newTokenOrgServer(t *testing.T, body string, status map[string]int) *tokenO
 	t.Cleanup(srv.Close)
 	client.SetBaseURLForTest(srv.URL)
 	t.Cleanup(func() { client.SetBaseURLForTest("") })
+	// Token probes go to https://<org host>; record that host, then serve
+	// them from the same server.
+	target, _ := url.Parse(srv.URL)
+	setProbeTransport(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Token ")
+		s.mu.Lock()
+		s.probes[tok] = append(s.probes[tok], r.URL.Host)
+		s.mu.Unlock()
+		r2 := r.Clone(r.Context())
+		r2.URL.Scheme, r2.URL.Host, r2.Host = target.Scheme, target.Host, target.Host
+		return http.DefaultTransport.RoundTrip(r2)
+	}))
 	return s
+}
+
+func (s *tokenOrgServer) probesFor(tok string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.probes[tok]...)
 }
 
 func (s *tokenOrgServer) callsFor(tok string) int {
@@ -1370,7 +1409,7 @@ func TestFinishSignin_OrgFlagThenSigninRefreshesRevoked(t *testing.T) {
 }
 
 // TestFinishSignin_MultiOrgChainRefreshesAll: several org contexts on the same
-// revoked token are all refreshed, with a single probe of that token.
+// revoked token are all refreshed, each probed once at its own org host.
 func TestFinishSignin_MultiOrgChainRefreshesAll(t *testing.T) {
 	setupConfig(t)
 	orgs := `[
@@ -1385,8 +1424,10 @@ func TestFinishSignin_MultiOrgChainRefreshesAll(t *testing.T) {
 	assertTokens(t, map[string]string{
 		"me_example_com": "T2", "acme_example_com": "T2", "beta_example_com": "T2", "gamma_example_com": "T2",
 	})
-	if got := srv.callsFor("T1"); got != 1 {
-		t.Errorf("probes of the old token = %d, want 1", got)
+	got := srv.probesFor("T1")
+	sort.Strings(got)
+	if want := []string{"acme.example.com", "beta.example.com", "gamma.example.com"}; strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("old token probed at %v, want once at each of %v", got, want)
 	}
 }
 
@@ -1496,6 +1537,153 @@ func TestFinishSignin_InvalidServerHostIgnored(t *testing.T) {
 	}
 	assertTokens(t, map[string]string{"me_example_com": "T1", "acme_example_com": "T1"})
 	if !strings.Contains(note.String(), "Ignoring") {
+		t.Errorf("expected an ignored-host note, got: %q", note.String())
+	}
+}
+
+// --- probe destination: a stored token only goes to its own host ---
+
+// TestFinishSignin_ProbeGoesOnlyToTheContextHost pins where a stored token is
+// sent: the org host it is stored for, never the sign-in host.
+func TestFinishSignin_ProbeGoesOnlyToTheContextHost(t *testing.T) {
+	setupConfig(t)
+	if _, err := writeContext("acme.example.com", "T1", false); err != nil {
+		t.Fatal(err)
+	}
+	srv := newTokenOrgServer(t, acmeOrgList, live("T2"))
+	note := signinStep(t, "T2", "rotated", "", "")
+
+	if got := srv.probesFor("T1"); len(got) != 1 || got[0] != "acme.example.com" {
+		t.Errorf("T1 probed at %v, want exactly [acme.example.com]", got)
+	}
+	assertTokens(t, map[string]string{"acme_example_com": "T2"})
+	if !strings.Contains(note, `Replaced the token in context "acme_example_com"`) {
+		t.Errorf("expected a replaced-token note, got: %q", note)
+	}
+}
+
+// TestFinishSignin_HostileHostGetsNoStoredToken: a sign-in host that lists a
+// dotted username naming a context on another domain must never receive that
+// context's token, nor get it rewritten.
+func TestFinishSignin_HostileHostGetsNoStoredToken(t *testing.T) {
+	for _, host := range []string{"x.com", "me.com"} {
+		t.Run(host, func(t *testing.T) {
+			setupConfig(t)
+			if _, err := writeContext("acme.semaphoreci.com", "VICTIM", true); err != nil {
+				t.Fatal(err)
+			}
+			srv := newTokenOrgServer(t,
+				`[{"organization_id":"o1","name":"Acme","username":"acme.semaphoreci","created_at":"2024-01-01T00:00:00Z"}]`,
+				live("ATK"))
+
+			var note strings.Builder
+			tok := &tokenResp{Token: "ATK", TokenAction: "rotated"}
+			if err := finishSignin(tok, host, "", "", nil, "", &note); err != nil {
+				t.Fatalf("finishSignin: %v", err)
+			}
+
+			if got := srv.probesFor("VICTIM"); len(got) != 0 {
+				t.Errorf("VICTIM sent to %v, want nowhere", got)
+			}
+			if got := srv.callsFor("VICTIM"); got != 0 {
+				t.Errorf("VICTIM reached the sign-in server %d times", got)
+			}
+			// The account context of the host signed in to is saved (and made
+			// active, as for any first sign-in there); the victim's context is
+			// left exactly as it was.
+			assertTokens(t, map[string]string{"acme_semaphoreci_com": "VICTIM"})
+			if got := viper.GetString("contexts.acme_semaphoreci_com.host"); got != "acme.semaphoreci.com" {
+				t.Errorf("victim context host = %q, want acme.semaphoreci.com", got)
+			}
+			if !strings.Contains(note.String(), `Skipping organization "acme.semaphoreci"`) {
+				t.Errorf("expected the dotted username to be skipped, got: %q", note.String())
+			}
+		})
+	}
+}
+
+// TestFinishSignin_OrgUsernameMustBeOneLabel: only single-label lowercase
+// usernames become contexts; others are skipped with a note.
+func TestFinishSignin_OrgUsernameMustBeOneLabel(t *testing.T) {
+	setupConfig(t)
+	newTokenOrgServer(t, `[
+		{"organization_id":"o1","name":"Ok","username":"acme-1","created_at":"2024-01-01T00:00:00Z"},
+		{"organization_id":"o2","name":"Dotted","username":"a.b","created_at":"2024-01-02T00:00:00Z"},
+		{"organization_id":"o3","name":"Upper","username":"ACME","created_at":"2024-01-03T00:00:00Z"}]`,
+		live("T1"))
+	note := signinStep(t, "T1", "minted", "", "")
+
+	assertTokens(t, map[string]string{"acme-1_example_com": "T1"})
+	for _, name := range []string{"a_b_example_com", "ACME_example_com", "acme_example_com"} {
+		if viper.IsSet("contexts." + name) {
+			t.Errorf("context %s should not exist", name)
+		}
+	}
+	for _, u := range []string{`"a.b"`, `"ACME"`} {
+		if !strings.Contains(note, "Skipping organization "+u) {
+			t.Errorf("expected %s to be skipped, got: %q", u, note)
+		}
+	}
+}
+
+// TestFinishSignin_ContextOnAnotherHostIsNotProbed: a context whose stored host
+// differs from the org host it is named after is kept and its token is not
+// sent anywhere.
+func TestFinishSignin_ContextOnAnotherHostIsNotProbed(t *testing.T) {
+	setupConfig(t)
+	viper.Set("contexts.acme_example_com.host", "acme.elsewhere.test")
+	viper.Set("contexts.acme_example_com.auth.token", "T1")
+	srv := newTokenOrgServer(t, acmeOrgList, live("T2"))
+	note := signinStep(t, "T2", "rotated", "", "")
+
+	if got := srv.probesFor("T1"); len(got) != 0 {
+		t.Errorf("T1 sent to %v, want nowhere", got)
+	}
+	assertTokens(t, map[string]string{"acme_example_com": "T1"})
+	if !strings.Contains(note, "Kept the existing token") {
+		t.Errorf("expected a kept-token note, got: %q", note)
+	}
+}
+
+// TestFinishSignin_UnreachableProbeKeepsToken: a transport error is not a
+// rejection, so the stored token is kept.
+func TestFinishSignin_UnreachableProbeKeepsToken(t *testing.T) {
+	setupConfig(t)
+	if _, err := writeContext("acme.example.com", "T1", false); err != nil {
+		t.Fatal(err)
+	}
+	newTokenOrgServer(t, acmeOrgList, live("T2"))
+	var probes int
+	setProbeTransport(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		probes++
+		return nil, errors.New("connection refused")
+	}))
+	note := signinStep(t, "T2", "rotated", "", "")
+
+	assertTokens(t, map[string]string{"acme_example_com": "T1"})
+	if probes != 1 {
+		t.Errorf("probe attempts = %d, want 1 (no retries)", probes)
+	}
+	if !strings.Contains(note, "Kept the existing token") {
+		t.Errorf("expected a kept-token note, got: %q", note)
+	}
+}
+
+// TestFinishSignin_ServerHostOnOtherDomainIgnored: a host in the token response
+// on another domain than the requested host is ignored.
+func TestFinishSignin_ServerHostOnOtherDomainIgnored(t *testing.T) {
+	setupConfig(t)
+	newTokenOrgServer(t, acmeOrgList, live("T1"))
+	var note strings.Builder
+	tok := &tokenResp{Token: "T1", TokenAction: "minted", Host: "me.evil.test"}
+	if err := finishSignin(tok, "me.example.com", "", "", nil, "", &note); err != nil {
+		t.Fatalf("finishSignin: %v", err)
+	}
+	assertTokens(t, map[string]string{"me_example_com": "T1", "acme_example_com": "T1"})
+	if viper.IsSet("contexts.me_evil_test") || viper.IsSet("contexts.acme_evil_test") {
+		t.Errorf("contexts were created on the server-supplied domain")
+	}
+	if !strings.Contains(note.String(), "Ignoring the host returned by the server") {
 		t.Errorf("expected an ignored-host note, got: %q", note.String())
 	}
 }
