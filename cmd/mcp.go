@@ -135,7 +135,7 @@ func buildMCPTool(cmd *cobra.Command, toolName string) mcp.Tool {
 	cmd.InheritedFlags()
 
 	opts := []mcp.ToolOption{
-		mcp.WithDescription(cmd.Short),
+		mcp.WithDescription(mcpDescription(cmd)),
 	}
 
 	// Positional args → single "args" string parameter
@@ -170,6 +170,20 @@ func buildMCPTool(cmd *cobra.Command, toolName string) mcp.Tool {
 	})
 
 	return mcp.NewTool(toolName, opts...)
+}
+
+// mcpDescriptionAnnotation holds a tool description that is longer than a
+// cobra Short can be (Short is one line in help listings). Commands whose
+// MCP description is fixed by a contract, like test run, set it.
+const mcpDescriptionAnnotation = "sem-ai:mcp-description"
+
+// mcpDescription is the tool description: the annotation when set, else the
+// command's Short.
+func mcpDescription(cmd *cobra.Command) string {
+	if d := cmd.Annotations[mcpDescriptionAnnotation]; d != "" {
+		return d
+	}
+	return cmd.Short
 }
 
 // toolCLIArgs turns an MCP tool call's arguments back into the argv the cobra

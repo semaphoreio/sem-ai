@@ -1,0 +1,73 @@
+version: v1.0
+name: Semaphore
+agent:
+  machine:
+    type: f1-standard-2
+    os_image: ubuntu2404
+blocks:
+  - name: "Ppl: Provision Test Image"
+    dependencies: []
+    run:
+      when: "change_in(['/plumber'])"
+    task:
+      jobs:
+        - name: "Build test image"
+          commands: [make build]
+  - name: "Ppl: Provision Prod Image"
+    dependencies: []
+    task:
+      jobs:
+        - name: "Build prod image"
+          commands: [make build]
+  - name: "Ppl: Deployment Preconditions"
+    dependencies: ["Ppl: Provision Prod Image"]
+    task:
+      jobs:
+        - name: "Check code"
+          commands: [make check.ex.code]
+  - name: "Ppl: QA"
+    dependencies: ["Ppl: Provision Test Image"]
+    task:
+      jobs:
+        - name: "Credo"
+          commands: [make lint.ex]
+        - name: "Test"
+          commands: [make test.ex]
+          parallelism: 2
+  - name: "Front: Provision Test Image"
+    dependencies: []
+    task:
+      jobs:
+        - name: Build test image
+          commands: [make build]
+  - name: "Front: QA"
+    dependencies: ["Front: Provision Test Image"]
+    task:
+      jobs:
+        - name: Elixir Tests
+          commands: [make test.ex]
+        - name: Javascript Tests
+          commands: [make test.js]
+        - name: Browser Tests
+          commands: [make test.ex]
+          parallelism: 5
+  - name: "Guard: Provision Test Image"
+    dependencies: []
+    task:
+      jobs:
+        - name: Build test image
+          commands: [make build]
+  - name: "Guard: QA"
+    dependencies: ["Guard: Provision Test Image"]
+    task:
+      jobs:
+        - name: Lint
+          commands: [make lint]
+        - name: Test
+          commands: [make test]
+  - name: "Docs: QA"
+    dependencies: []
+    task:
+      jobs:
+        - name: Lint
+          commands: [make lint]

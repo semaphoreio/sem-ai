@@ -24,6 +24,10 @@ type TestResult struct {
 	// caller that fetched the unified pipeline-wide report slice it back
 	// into per-job subsets.
 	JobID string `json:"job_id,omitempty"`
+	// Details is the full failure body (assertion diff, stack trace) when
+	// the source has one. Not serialized: `test report` output stays as it
+	// was; `test run` uses it for failure excerpts.
+	Details string `json:"-"`
 }
 
 // TestReport is the parsed summary from a job's test output.
@@ -451,8 +455,10 @@ func parseSemaphoreTestResults(data []byte) *TestReport {
 				switch {
 				case t.Failure != nil:
 					res.Message = t.Failure.Message
+					res.Details = t.Failure.Body
 				case t.Error != nil:
 					res.Message = t.Error.Message
+					res.Details = t.Error.Body
 				}
 				report.Tests = append(report.Tests, res)
 			}
@@ -574,10 +580,12 @@ func ParseJUnitXML(data []byte) *TestReport {
 				report.Failed++
 				tr.Status = "failed"
 				tr.Message = tc.Failure.message()
+				tr.Details = strings.TrimSpace(tc.Failure.Body)
 			case tc.Error != nil:
 				report.Failed++
 				tr.Status = "failed"
 				tr.Message = tc.Error.message()
+				tr.Details = strings.TrimSpace(tc.Error.Body)
 			case tc.Skipped != nil:
 				report.Skipped++
 				tr.Status = "skipped"

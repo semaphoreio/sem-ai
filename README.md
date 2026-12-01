@@ -221,6 +221,11 @@ All analytics commands accept `--project` (auto-detected from git), `--days`, `-
 | `test summary --pipeline <id>` | Parsed test results with file:line:message |
 | `test report --pipeline <id>` | Detailed test report |
 | `test flaky --project <p>` | Detect flaky tests across recent runs |
+| `test run [TESTS...]` | Run only the selected tests (plus their setup blocks) in CI against the pushed HEAD; returns failures with file:line and `next` steps. `--dry-run` prints the plan and the API request without sending it |
+| `test status <run_id>` | Status or final result of a `test run` |
+| `test targets` | What `test run` accepts: targets and profiles from `.semaphore/selective.yml` |
+
+`test run` resolves repo-relative, cwd-relative and service-relative paths, `file:line`, directories, globs and source files against the commit, checks everything before scheduling (uncommitted changes, HEAD pushed, config, pipeline), and exits 0 passed · 1 your code failed · 2 bad call · 3 platform problem · 4 still running. With no tests it runs what the branch changed. Over MCP, `test_run` returns once the run is scheduled and `test_status` waits at most 30 s per call, because each sem-ai tool call holds the server.
 
 ### Deployment targets
 
@@ -394,6 +399,7 @@ pkg/client/    HTTP client with retry, pagination, versioned API support
 pkg/config/    Configuration loading from ~/.sem.yaml
 pkg/output/    JSON/table/YAML output engine
 pkg/testparse/ Test result parsers (Go, pytest, rspec, minitest, jest, ExUnit, JUnit)
+pkg/testrun/   Selective test runs: input resolution, SEM_SELECTION, outcomes
 pkg/gitutil/   Git remote/branch detection
 .agents/       Agent skill definitions
 ```

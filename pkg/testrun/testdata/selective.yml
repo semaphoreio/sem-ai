@@ -1,0 +1,40 @@
+# Sample selective.yml modeled on contract §9 and the semaphore monorepo.
+version: v1
+pipeline_file: .semaphore/semaphore.yml
+targets:
+  - id: ppl
+    block: "Ppl: QA"
+    job: "Test"
+    match: ["plumber/ppl/test/**/*_test.exs"]
+    exclude: []
+    sources: ["plumber/ppl/lib/**"]
+    strip_prefix: "plumber/ppl/"
+    env: TEST_FILE
+    format: space
+    supports_line: true
+    accepts_dirs: true
+    with_jobs: ["Credo"]
+  - id: front
+    block: "Front: QA"
+    job: "Elixir Tests"
+    match: ["front/test/**/*_test.exs"]
+    exclude: ["front/test/browser/**"]
+    sources: ["front/lib/**"]
+    strip_prefix: "front/"
+    env: TEST_FILE
+    supports_line: true
+    accepts_dirs: true
+  - id: guard
+    block: "Guard: QA"
+    job: "Test"
+    match: ["guard/test/**/*_test.exs"]
+    sources: ["guard/lib/**"]
+    strip_prefix: "guard"
+    env: GUARD_TESTS
+    format: newline
+    supports_line: false
+    accepts_dirs: false
+    parallelism: 1
+profiles:
+  lint: ["*: QA/Credo", "*: QA/Lint"]
+  checks: ["*: Deployment Preconditions/Check code"]

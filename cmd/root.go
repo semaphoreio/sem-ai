@@ -113,9 +113,18 @@ func Execute() {
 		os.Exit(statusExitCode)
 	}
 
+	// test run/status/targets set their own exit codes (contract §4.2) and
+	// print their own errors.
+	if cmdExitCode != 0 {
+		os.Exit(cmdExitCode)
+	}
+
 	if err != nil {
 		if err == errExamplesShown {
 			return
+		}
+		if err == errResultPrinted {
+			os.Exit(1)
 		}
 		if !output.Reported() {
 			fmt.Fprintln(os.Stderr, "Error:", err)

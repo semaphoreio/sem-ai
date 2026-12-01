@@ -345,45 +345,46 @@ func fetchTestReports(pipelineID string) ([]jobReport, error) {
 
 	for _, block := range pplData.Blocks {
 		for _, job := range block.Jobs {
-			jr := jobReport{
+			reports = append(reports, jobReport{
 				JobID:   job.JobID,
 				JobName: job.Name,
 				Status:  job.Status,
 				Result:  job.Result,
-			}
-
-			// Strategy 1: slice this job's tests out of the unified report,
-			// matched by the job_id each test carries. If the unified report
-			// has nothing attributed to this job (e.g. it predates job-id
-			// tagging, or this job doesn't publish JUnit), fall through.
-			if wfReport != nil {
-				if report := sliceReportForJob(wfReport, job.JobID); report != nil {
-					report.Source = "workflow-artifact"
-					jr.Report = report
-					reports = append(reports, jr)
-					continue
-				}
-			}
-
-			// Strategy 2: per-job JOB-scope artifact (JUnit JSON, then XML)
-			if report := fetchArtifactTestResults(c, job.JobID); report != nil {
-				report.Source = "artifact"
-				jr.Report = report
-				reports = append(reports, jr)
-				continue
-			}
-
-			// Strategy 3: parse test output from job logs
-			if report := fetchLogTestResults(c, job.JobID); report != nil {
-				report.Source = "log"
-				jr.Report = report
-			}
-
-			reports = append(reports, jr)
+				Report:  jobTestReport(c, wfReport, job.JobID),
+			})
 		}
 	}
 
 	return reports, nil
+}
+
+// jobTestReport resolves one job's test report through the fallback chain
+// fetchTestReports documents (strategies 1-3), given the pipeline's unified
+// report (nil when absent). Returns nil when no source has one.
+func jobTestReport(c *client.Client, wfReport *testparse.TestReport, jobID string) *testparse.TestReport {
+	// Strategy 1: slice this job's tests out of the unified report,
+	// matched by the job_id each test carries. If the unified report
+	// has nothing attributed to this job (e.g. it predates job-id
+	// tagging, or this job doesn't publish JUnit), fall through.
+	if wfReport != nil {
+		if report := sliceReportForJob(wfReport, jobID); report != nil {
+			report.Source = "workflow-artifact"
+			return report
+		}
+	}
+
+	// Strategy 2: per-job JOB-scope artifact (JUnit JSON, then XML)
+	if report := fetchArtifactTestResults(c, jobID); report != nil {
+		report.Source = "artifact"
+		return report
+	}
+
+	// Strategy 3: parse test output from job logs
+	if report := fetchLogTestResults(c, jobID); report != nil {
+		report.Source = "log"
+		return report
+	}
+	return nil
 }
 
 // sliceReportForJob extracts the subset of a merged/unified report's tests
