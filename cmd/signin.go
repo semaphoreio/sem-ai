@@ -347,7 +347,10 @@ func finishSignin(tok *tokenResp, host, orgName, orgHost string, orgc *http.Clie
 
 	if tok.TokenAction == "rotated" {
 		fmt.Fprintf(w, "Signed in to an existing account; skipping organization creation (--org %s). Create organizations from the web app.\n", orgName)
-		return saveSigninContext(saveHost, tok.Token, tok.TokenAction)
+		// The token was reset, so org contexts holding the old one are dead:
+		// run the same discovery as a plain sign-in, which refreshes them and
+		// activates an org instead of leaving the account host active.
+		return finishAccountSignin(saveHost, tok.Token, tok.TokenAction, w)
 	}
 
 	// Optional first-org creation. Save the account context silently first,
@@ -690,6 +693,15 @@ type userOrg struct {
 // convenience: if it fails, the sign-in still succeeds with the account context
 // saved and a clear pointer to `connect`/`context switch`.
 func finishAccountSignin(accountHost, token, tokenAction string, w io.Writer) error {
+	// The account context's token as it was before this sign-in overwrites it.
+	// After a reset it is the token that just died, so an org context holding
+	// exactly this token is this account's own and is replaced without asking
+	// the server (which may still accept it from its auth cache).
+	prevAccountToken := viper.GetString(fmt.Sprintf("contexts.%s.auth.token", contextNameForHost(accountHost)))
+	if tokenAction != "rotated" || prevAccountToken == token {
+		prevAccountToken = ""
+	}
+
 	orgs, err := listUserOrgs(accountHost, token)
 	if err != nil {
 		// Sign-in itself succeeded; don't fail the command. Save the account
@@ -747,63 +759,98 @@ func finishAccountSignin(accountHost, token, tokenAction string, w io.Writer) er
 	}
 	autoActivate := !orgContextNames[existingActive]
 
+	// Decide first which org contexts get the new token, then pick the context
+	// to activate among those only: activating a context that kept another
+	// account's token would act as that account.
+	type plan struct {
+		org     userOrg
+		host    string
+		name    string
+		foreign bool
+		keep    bool
+	}
+	plans := make([]plan, 0, len(orgs))
+	for _, o := range orgs {
+		host := o.Username + "." + domain
+		name := contextNameForHost(host)
+		stored := viper.GetString(fmt.Sprintf("contexts.%s.auth.token", name))
+		storedHost := viper.GetString(fmt.Sprintf("contexts.%s.host", name))
+		// A different token already stored here is replaced when it is the
+		// account token this sign-in just reset (no check needed), or when its
+		// own org host rejects it: a token revoked by an earlier sign-in (even
+		// one whose org listing failed) is refreshed, while a live token (a
+		// service account, a token added with `connect`, another user's
+		// sign-in) is kept. The token is only ever sent to the host it is
+		// already stored for, and a context pointing at another host is kept
+		// without asking anyone.
+		foreign := stored != "" && stored != token
+		keep := foreign && stored != prevAccountToken && (storedHost != host || !probeTokenRejected(host, stored))
+		plans = append(plans, plan{org: o, host: host, name: name, foreign: foreign, keep: keep})
+	}
+
 	var active userOrg
+	haveActive := false
 	if autoActivate {
-		active = mostRecentOrg(orgs)
+		var candidates []userOrg
+		for _, p := range plans {
+			if !p.keep {
+				candidates = append(candidates, p.org)
+			}
+		}
+		if len(candidates) > 0 {
+			active, haveActive = mostRecentOrg(candidates), true
+		}
 	}
 
 	written := make([]map[string]string, 0, len(orgs))
 	var activeHost, activeName string
 
-	for _, o := range orgs {
-		host := o.Username + "." + domain
+	for _, p := range plans {
 		// Refresh the token for every org context (expected on re-auth), but only
 		// flip active-context when this is a first-time signin.
-		makeActive := autoActivate && o.Username == active.Username
-		name := contextNameForHost(host)
-		stored := viper.GetString(fmt.Sprintf("contexts.%s.auth.token", name))
-		storedHost := viper.GetString(fmt.Sprintf("contexts.%s.host", name))
-		// A different token already stored here is replaced only when its own
-		// org host rejects it: a token revoked by an earlier sign-in (even one
-		// whose org listing failed) is refreshed, while a live token (a service
-		// account, a token added with `connect`, another user's sign-in) is kept.
-		// The token is only ever sent to the host it is already stored for, and
-		// a context pointing at another host is kept without asking anyone.
-		foreign := stored != "" && stored != token
-		keep := foreign && (storedHost != host || !probeTokenRejected(host, stored))
+		makeActive := haveActive && p.org.Username == active.Username
 		var err error
-		if keep {
-			fmt.Fprintf(w, "Kept the existing token in context %q (the server still accepts it, or it could not be checked); replace it with `sem-ai connect %s <token>` if needed.\n", name, host)
-			if makeActive {
-				viper.Set("active-context", name)
-				err = config.Write()
-			}
+		if p.keep {
+			fmt.Fprintf(w, "Kept the existing token in context %q (the server still accepts it, or it could not be checked); replace it with `sem-ai connect %s <token>` if needed.\n", p.name, p.host)
 		} else {
-			if foreign {
-				fmt.Fprintf(w, "Replaced the token in context %q: %s rejected it as revoked or deactivated.\n", name, host)
+			if p.foreign {
+				fmt.Fprintf(w, "Replaced the token in context %q: it was revoked or deactivated.\n", p.name)
 			}
-			_, err = writeContext(host, token, makeActive)
+			_, err = writeContext(p.host, token, makeActive)
 		}
 		if err != nil {
-			output.Error("config_error", fmt.Sprintf("signed in, but saving org context %q failed: %s", host, err), 1)
+			output.Error("config_error", fmt.Sprintf("signed in, but saving org context %q failed: %s", p.host, err), 1)
 			return err
 		}
-		if makeActive || (!autoActivate && name == existingActive) {
-			activeHost, activeName = host, name
+		if makeActive || (!autoActivate && p.name == existingActive) {
+			activeHost, activeName = p.host, p.name
 		}
 		entry := map[string]string{
-			"host":            host,
-			"context":         name,
-			"organization":    o.Username,
-			"organization_id": o.OrganizationID,
+			"host":            p.host,
+			"context":         p.name,
+			"organization":    p.org.Username,
+			"organization_id": p.org.OrganizationID,
 		}
-		if keep {
+		if p.keep {
 			entry["token"] = "kept_existing"
 		}
 		written = append(written, entry)
 	}
 
+	if autoActivate && !haveActive {
+		// Every org context kept another account's token, so none can be
+		// activated: fall back to the account context, which holds this token.
+		name, err := writeContext(accountHost, token, true)
+		if err != nil {
+			output.Error("config_error", fmt.Sprintf("failed to write config: %s", err), 1)
+			return err
+		}
+		activeHost, activeName = accountHost, name
+	}
+
 	switch {
+	case autoActivate && !haveActive:
+		fmt.Fprintf(w, "Signed in. No organization context could take this token, so the account context %q is active; switch with `sem-ai context switch <name>`.\n", activeName)
 	case !autoActivate:
 		fmt.Fprintf(w, "Signed in. Left your active context %q unchanged (%d organizations available); switch with `sem-ai context switch <name>`.\n", activeName, len(orgs))
 	case len(orgs) > 1:

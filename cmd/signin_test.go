@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -870,6 +869,7 @@ func TestFinishSignin_LegacyServerCreatesOrg(t *testing.T) {
 func TestFinishSignin_RotatedSkipsOrg(t *testing.T) {
 	setupConfig(t)
 	srv, cap := newOrgServer(t, 200, `{"organization_id":"org-1","name":"myorg","username":"myorg"}`)
+	newOrgListServer(t, 200, `[{"organization_id":"org-1","name":"Myorg","username":"myorg","created_at":"2024-01-01T00:00:00Z"}]`)
 
 	var note strings.Builder
 	tok := &tokenResp{Token: "acct-token", TokenAction: "rotated"}
@@ -884,16 +884,44 @@ func TestFinishSignin_RotatedSkipsOrg(t *testing.T) {
 	if !strings.Contains(note.String(), "skipping organization creation") {
 		t.Errorf("expected a skip note, got: %q", note.String())
 	}
-	// The sign-in itself still completed: account context saved and active.
-	if got := viper.GetString("active-context"); got != "me_example_com" {
-		t.Errorf("active-context = %q, want me_example_com", got)
-	}
+	// The sign-in itself completed: account context saved with the new token.
 	if got := viper.GetString("contexts.me_example_com.auth.token"); got != "acct-token" {
 		t.Errorf("account token = %q, want acct-token", got)
 	}
-	// No org context was created.
-	if got := viper.GetString("contexts.myorg_example_com.host"); got != "" {
-		t.Errorf("org context should not exist, got host = %q", got)
+	// Org creation was skipped, but the user's existing org is discovered and
+	// activated with the new token, so the next command does not 401.
+	if got := viper.GetString("active-context"); got != "myorg_example_com" {
+		t.Errorf("active-context = %q, want myorg_example_com", got)
+	}
+	if got := viper.GetString("contexts.myorg_example_com.auth.token"); got != "acct-token" {
+		t.Errorf("org token = %q, want acct-token", got)
+	}
+}
+
+// TestFinishSignin_RotatedOrgFlagRefreshesOldOrgContexts: `signin --org` by an
+// existing account whose org contexts hold the reset token ends with the org
+// context on the new token and active, not the account host.
+func TestFinishSignin_RotatedOrgFlagRefreshesOldOrgContexts(t *testing.T) {
+	setupConfig(t)
+	for _, h := range []string{"me.example.com", "acme.example.com"} {
+		if _, err := writeContext(h, "old-token", h == "me.example.com"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The server still accepts the old token (auth cache).
+	srv, cap := newOrgServer(t, 200, `{"organization_id":"x","name":"x","username":"x"}`)
+	newTokenOrgServer(t, acmeOrgList, live("acct-token", "old-token"))
+
+	tok := &tokenResp{Token: "acct-token", TokenAction: "rotated"}
+	if err := finishSignin(tok, "me.example.com", "newco", "newco.example.com", srv.Client(), srv.URL, io.Discard); err != nil {
+		t.Fatalf("finishSignin: %v", err)
+	}
+	if got := atomic.LoadInt64(&cap.calls); got != 0 {
+		t.Errorf("org create calls = %d, want 0", got)
+	}
+	assertTokens(t, map[string]string{"me_example_com": "acct-token", "acme_example_com": "acct-token"})
+	if got := viper.GetString("active-context"); got != "acme_example_com" {
+		t.Errorf("active-context = %q, want acme_example_com", got)
 	}
 }
 
@@ -1153,9 +1181,10 @@ func TestFinishSignin_NoOrg_KeepsForeignToken(t *testing.T) {
 	if got := viper.GetString("contexts.beta_example_com.auth.token"); got != "acct-token" {
 		t.Errorf("beta token = %q, want acct-token", got)
 	}
-	// First-time signin still activates the newest org; its own token is kept.
-	if got := viper.GetString("active-context"); got != "acme_example_com" {
-		t.Errorf("active-context = %q, want acme_example_com", got)
+	// The newest org (acme) kept another account's token, so the newest org
+	// that got the new token (beta) is activated instead.
+	if got := viper.GetString("active-context"); got != "beta_example_com" {
+		t.Errorf("active-context = %q, want beta_example_com", got)
 	}
 	if !strings.Contains(note.String(), "Kept the existing token") {
 		t.Errorf("expected a kept-token note, got: %q", note.String())
@@ -1424,18 +1453,22 @@ func TestFinishSignin_MultiOrgChainRefreshesAll(t *testing.T) {
 	assertTokens(t, map[string]string{
 		"me_example_com": "T2", "acme_example_com": "T2", "beta_example_com": "T2", "gamma_example_com": "T2",
 	})
-	got := srv.probesFor("T1")
-	sort.Strings(got)
-	if want := []string{"acme.example.com", "beta.example.com", "gamma.example.com"}; strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Errorf("old token probed at %v, want once at each of %v", got, want)
+	// T1 was the account context's token, so it is replaced without a probe.
+	if got := srv.probesFor("T1"); len(got) != 0 {
+		t.Errorf("old token probed at %v, want no probe", got)
 	}
 }
 
 // TestFinishSignin_OtherAccountKeepsItsContexts: user B signing in on a host
 // where user A is signed in must not move A's still-valid token out of A's org
-// contexts, for either a new (minted) or an existing (rotated) account B.
+// contexts, for a new (minted or legacy) account B. For an existing (rotated)
+// account B the same setup is indistinguishable from a re-sign-in of A: the
+// account context holds TA, so TA is taken to be the token that was just reset
+// (see TestFinishSignin_RotatedReplacesPreviousAccountToken); the rotated case
+// where the foreign token is not the account's is covered by
+// TestFinishSignin_RotatedKeepsOtherAccountsLiveToken.
 func TestFinishSignin_OtherAccountKeepsItsContexts(t *testing.T) {
-	for _, action := range []string{"minted", "rotated", ""} {
+	for _, action := range []string{"minted", ""} {
 		t.Run("action="+action, func(t *testing.T) {
 			setupConfig(t)
 			for host, token := range map[string]string{
@@ -1746,4 +1779,121 @@ func TestFinishSignin_SameTokenIsNotProbed(t *testing.T) {
 	if strings.Contains(note, "Kept the existing token") || strings.Contains(note, "Replaced the token") {
 		t.Errorf("unexpected token note: %q", note)
 	}
+}
+
+// TestFinishSignin_RotatedReplacesPreviousAccountToken: the server still
+// accepts the token this sign-in just reset (its auth cache lives a few
+// minutes), yet an org context holding exactly that token gets the new one and
+// the active context ends on it. No probe is sent for it.
+func TestFinishSignin_RotatedReplacesPreviousAccountToken(t *testing.T) {
+	setupConfig(t)
+	if _, err := writeContext("me.example.com", "old-token", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeContext("acme.example.com", "old-token", true); err != nil {
+		t.Fatal(err)
+	}
+	srv := newTokenOrgServer(t, acmeOrgList, live("acct-token", "old-token"))
+
+	note := signinStep(t, "acct-token", "rotated", "", "")
+
+	assertTokens(t, map[string]string{"me_example_com": "acct-token", "acme_example_com": "acct-token"})
+	if got := viper.GetString("active-context"); got != "acme_example_com" {
+		t.Errorf("active-context = %q, want acme_example_com", got)
+	}
+	if got := srv.probesFor("old-token"); len(got) != 0 {
+		t.Errorf("old token probed %v, want no probe", got)
+	}
+	if strings.Contains(note, "Kept the existing token") {
+		t.Errorf("unexpected kept-token note: %q", note)
+	}
+}
+
+// TestFinishSignin_RotatedKeepsOtherAccountsLiveToken: a live token that is
+// neither the new token nor the account's previous one belongs to someone else
+// and is kept, still probed, even on a rotated sign-in.
+func TestFinishSignin_RotatedKeepsOtherAccountsLiveToken(t *testing.T) {
+	setupConfig(t)
+	if _, err := writeContext("me.example.com", "old-token", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeContext("acme.example.com", "other-token", false); err != nil {
+		t.Fatal(err)
+	}
+	srv := newTokenOrgServer(t, acmeOrgList, live("acct-token", "old-token", "other-token"))
+
+	note := signinStep(t, "acct-token", "rotated", "", "")
+
+	assertTokens(t, map[string]string{"acme_example_com": "other-token", "me_example_com": "acct-token"})
+	if got := srv.probesFor("other-token"); len(got) != 1 {
+		t.Errorf("other token probes = %v, want 1", got)
+	}
+	if !strings.Contains(note, "Kept the existing token") {
+		t.Errorf("expected kept-token note, got %q", note)
+	}
+}
+
+// TestFinishSignin_MintedDoesNotTrustPreviousAccountToken: the no-probe
+// replacement applies only to a reset (rotated) sign-in. A minted sign-in over
+// a stale account context must not overwrite a live org token.
+func TestFinishSignin_MintedDoesNotTrustPreviousAccountToken(t *testing.T) {
+	setupConfig(t)
+	if _, err := writeContext("me.example.com", "TA", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeContext("acme.example.com", "TA", false); err != nil {
+		t.Fatal(err)
+	}
+	newTokenOrgServer(t, acmeOrgList, live("acct-token", "TA"))
+
+	signinStep(t, "acct-token", "minted", "", "")
+
+	assertTokens(t, map[string]string{"acme_example_com": "TA"})
+}
+
+// TestFinishSignin_ActivatesNewestOrgThatGotTheToken: the newest org keeps
+// another account's live token, so the newest org that actually received the
+// new token is activated instead; the kept context is never active.
+func TestFinishSignin_ActivatesNewestOrgThatGotTheToken(t *testing.T) {
+	setupConfig(t)
+	if _, err := writeContext("newest.example.com", "sa-token", false); err != nil {
+		t.Fatal(err)
+	}
+	newTokenOrgServer(t, `[
+		{"organization_id":"o1","name":"Newest","username":"newest","created_at":"2024-09-01T00:00:00Z"},
+		{"organization_id":"o2","name":"Middle","username":"middle","created_at":"2024-05-01T00:00:00Z"},
+		{"organization_id":"o3","name":"Oldest","username":"oldest","created_at":"2020-01-01T00:00:00Z"}]`,
+		live("acct-token", "sa-token"))
+
+	note := signinStep(t, "acct-token", "minted", "", "")
+
+	if got := viper.GetString("active-context"); got != "middle_example_com" {
+		t.Errorf("active-context = %q, want middle_example_com", got)
+	}
+	assertTokens(t, map[string]string{
+		"newest_example_com": "sa-token",
+		"middle_example_com": "acct-token",
+		"oldest_example_com": "acct-token",
+	})
+	if !strings.Contains(note, `Activated "middle.example.com"`) {
+		t.Errorf("note = %q, want activation of middle.example.com", note)
+	}
+}
+
+// TestFinishSignin_AllOrgsKeptActivatesAccountContext: when every org context
+// keeps another account's token, none is activated; the account context, which
+// holds the new token, is.
+func TestFinishSignin_AllOrgsKeptActivatesAccountContext(t *testing.T) {
+	setupConfig(t)
+	if _, err := writeContext("acme.example.com", "sa-token", false); err != nil {
+		t.Fatal(err)
+	}
+	newTokenOrgServer(t, acmeOrgList, live("acct-token", "sa-token"))
+
+	signinStep(t, "acct-token", "minted", "", "")
+
+	if got := viper.GetString("active-context"); got != "me_example_com" {
+		t.Errorf("active-context = %q, want me_example_com", got)
+	}
+	assertTokens(t, map[string]string{"acme_example_com": "sa-token", "me_example_com": "acct-token"})
 }
