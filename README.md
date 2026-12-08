@@ -313,6 +313,8 @@ sem-ai testbox ssh --id <id>
 sem-ai testbox stop --id <id>
 ```
 
+By default, `testbox run` excludes `.git/`, respects `.gitignore` rules, and unconditionally skips common secret and credential files (`.env*` except `.env.example`/`.env.sample`/`.env.template`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `.aws/`, `.ssh/`, `.npmrc`, `.netrc`, `.pypirc`). Pass `--exclude <pattern>` (repeatable) to exclude additional paths, or `--no-gitignore` to skip `.gitignore` rules while keeping `.git/` and secret exclusions active.
+
 ## Output
 
 All commands output JSON by default:
