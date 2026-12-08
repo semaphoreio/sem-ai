@@ -6,6 +6,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync"
+	"time"
 
 	"github.com/semaphoreio/sem-ai/pkg/client"
 	"github.com/semaphoreio/sem-ai/pkg/config"
@@ -41,34 +44,29 @@ var pipelineTopologyCmd = &cobra.Command{
 var criticalPathCmd = &cobra.Command{
 	Use:   "critical-path <pipeline-id>",
 	Short: "Show the longest dependency chain (bottleneck) in a pipeline",
-	Args:  cobra.ExactArgs(1),
+	Long: `Shows the chain of dependent blocks that took the longest, which is the
+part of the pipeline that sets its wall-clock time.
+
+Block dependencies come from the pipeline's stored definition
+(describe_topology). Each block is weighted by its wall time: from its first
+job's creation to its last job's finish, so queue time counts. If job timings
+cannot be read, the longest chain by block count is shown instead and
+"weighted_by" says so. If no dependency information is available at all the
+command fails instead of guessing.`,
+	Args:    cobra.ExactArgs(1),
 	Example: `  sem-ai critical-path <pipeline-id>`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if !config.IsConfigured() {
 			return fmt.Errorf("not configured; run 'sem-ai connect' first")
 		}
-		topo, err := fetchTopology(args[0])
+		c := client.New()
+		td, err := loadTopology(c, args[0])
 		if err != nil {
 			output.Error("api_error", err.Error(), 1)
 			return err
 		}
 
-		blocks, _ := topo["blocks"].([]blockTopology)
-		if blocks == nil {
-			// try interface conversion
-			rawBlocks, _ := topo["blocks"].([]interface{})
-			if len(rawBlocks) == 0 {
-				output.Result(map[string]any{
-					"pipeline_id":   args[0],
-					"critical_path": []string{},
-					"message":       "no blocks found",
-				})
-				return nil
-			}
-		}
-
-		blocksTyped := topoBlocksFromMap(topo)
-		if len(blocksTyped) == 0 {
+		if len(td.blocks) == 0 {
 			output.Result(map[string]any{
 				"pipeline_id":   args[0],
 				"critical_path": []string{},
@@ -77,14 +75,37 @@ var criticalPathCmd = &cobra.Command{
 			return nil
 		}
 
-		critPath := computeCriticalPath(blocksTyped)
+		if td.source == topologySourceNone {
+			err := fmt.Errorf("%s", noDependencySourceMessage)
+			output.Error("no_dependency_source", err.Error(), 1)
+			return err
+		}
 
-		output.Result(map[string]any{
+		durations := fetchBlockDurations(c, td.blocks, time.Now())
+		path := computeCriticalPath(td.blocks, durations)
+
+		result := map[string]any{
 			"pipeline_id":   args[0],
-			"critical_path": critPath,
-			"depth":         len(critPath),
-			"total_blocks":  len(blocksTyped),
-		})
+			"critical_path": path,
+			"depth":         len(path),
+			"total_blocks":  len(td.blocks),
+			"source":        td.source,
+		}
+		if durations != nil {
+			var total int64
+			perBlock := make([]map[string]any, 0, len(path))
+			for _, name := range path {
+				total += durations[name]
+				perBlock = append(perBlock, map[string]any{"block": name, "duration_seconds": durations[name]})
+			}
+			result["weighted_by"] = "duration"
+			result["duration_seconds"] = total
+			result["blocks"] = perBlock
+		} else {
+			result["weighted_by"] = "block_count"
+			result["warning"] = "job timings unavailable; longest chain is by block count, not time"
+		}
+		output.Result(result)
 		return nil
 	},
 }
@@ -175,48 +196,189 @@ type blockTopology struct {
 	State        string   `json:"state"`
 	Result       string   `json:"result"`
 	Dependencies []string `json:"dependencies"`
+	// jobIDs are the block's job ids from the detailed pipeline, used to
+	// weight the critical path by time. Not part of the output.
+	jobIDs []string
 }
 
-// computeCriticalPath finds the longest dependency chain in a set of blocks.
-func computeCriticalPath(blocks []blockTopology) []string {
+// computeCriticalPath returns the heaviest dependency chain through the block
+// DAG. With durations (block name -> seconds) a chain's weight is the sum of
+// its blocks' durations; ties, and the nil-durations case, go to the chain
+// with more blocks. Remaining ties keep the first chain in block order.
+// Dependencies on unknown blocks are ignored, and a dependency cycle (which
+// Semaphore rejects, but a local YAML could hold) is cut instead of recursing
+// forever.
+func computeCriticalPath(blocks []blockTopology, durations map[string]int64) []string {
 	blockMap := map[string]*blockTopology{}
 	for i := range blocks {
 		blockMap[blocks[i].Name] = &blocks[i]
 	}
 
-	memo := map[string][]string{}
-	var longestPath func(name string) []string
-	longestPath = func(name string) []string {
+	type chain struct {
+		path     []string
+		duration int64
+	}
+	heavier := func(a, b chain) bool {
+		if a.duration != b.duration {
+			return a.duration > b.duration
+		}
+		return len(a.path) > len(b.path)
+	}
+
+	memo := map[string]chain{}
+	visiting := map[string]bool{}
+	var longest func(name string) chain
+	longest = func(name string) chain {
 		if cached, ok := memo[name]; ok {
 			return cached
 		}
-		bi := blockMap[name]
-		if bi == nil || len(bi.Dependencies) == 0 {
-			memo[name] = []string{name}
-			return memo[name]
-		}
-		var best []string
-		for _, dep := range bi.Dependencies {
-			p := longestPath(dep)
-			if len(p) > len(best) {
+		visiting[name] = true
+		var best chain
+		for _, dep := range blockMap[name].Dependencies {
+			if blockMap[dep] == nil || visiting[dep] {
+				continue
+			}
+			if p := longest(dep); heavier(p, best) {
 				best = p
 			}
 		}
-		result := make([]string, len(best)+1)
-		copy(result, best)
-		result[len(best)] = name
-		memo[name] = result
-		return result
+		visiting[name] = false
+		path := make([]string, len(best.path)+1)
+		copy(path, best.path)
+		path[len(best.path)] = name
+		memo[name] = chain{path: path, duration: best.duration + durations[name]}
+		return memo[name]
 	}
 
-	var critPath []string
-	for _, bi := range blocks {
-		p := longestPath(bi.Name)
-		if len(p) > len(critPath) {
-			critPath = p
+	var crit chain
+	for _, b := range blocks {
+		if p := longest(b.Name); heavier(p, crit) {
+			crit = p
 		}
 	}
-	return critPath
+	if crit.path == nil {
+		return []string{}
+	}
+	return crit.path
+}
+
+// unixField decodes a timestamp the jobs API may render as a JSON number or
+// as a string of unix seconds (int64 fields over the gateway).
+type unixField int64
+
+func (u *unixField) UnmarshalJSON(b []byte) error {
+	var s string
+	if json.Unmarshal(b, &s) == nil {
+		if s == "" {
+			*u = 0
+			return nil
+		}
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return err
+		}
+		*u = unixField(n)
+		return nil
+	}
+	var n int64
+	if err := json.Unmarshal(b, &n); err != nil {
+		return err
+	}
+	*u = unixField(n)
+	return nil
+}
+
+// maxJobTimingFetches bounds concurrent GET /jobs/<id> calls.
+const maxJobTimingFetches = 8
+
+// fetchBlockDurations returns each block's wall time in seconds: from its
+// first job's create time to its last job's finish time (now, for a job still
+// running). A block whose jobs never started counts as 0. Returns nil if any
+// job's timing could not be read, so the caller falls back to block count
+// instead of ranking on partial data.
+func fetchBlockDurations(c *client.Client, blocks []blockTopology, now time.Time) map[string]int64 {
+	type timing struct{ create, start, finish int64 }
+	type job struct {
+		block, id string
+	}
+	var jobs []job
+	for _, b := range blocks {
+		for _, id := range b.jobIDs {
+			jobs = append(jobs, job{b.Name, id})
+		}
+	}
+
+	timings := make([]timing, len(jobs))
+	failed := make([]bool, len(jobs))
+	sem := make(chan struct{}, maxJobTimingFetches)
+	var wg sync.WaitGroup
+	for i, j := range jobs {
+		wg.Add(1)
+		go func(i int, id string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			resp, err := c.Get("jobs", id)
+			if err != nil || resp.StatusCode != 200 {
+				failed[i] = true
+				return
+			}
+			var body struct {
+				Metadata struct {
+					CreateTime unixField `json:"create_time"`
+					StartTime  unixField `json:"start_time"`
+					FinishTime unixField `json:"finish_time"`
+				} `json:"metadata"`
+			}
+			if json.Unmarshal(resp.Body, &body) != nil {
+				failed[i] = true
+				return
+			}
+			timings[i] = timing{int64(body.Metadata.CreateTime), int64(body.Metadata.StartTime), int64(body.Metadata.FinishTime)}
+		}(i, j.id)
+	}
+	wg.Wait()
+
+	type span struct{ first, last int64 }
+	spans := map[string]*span{}
+	for i, j := range jobs {
+		if failed[i] {
+			return nil
+		}
+		t := timings[i]
+		begin := t.create
+		if begin == 0 {
+			begin = t.start
+		}
+		if begin == 0 || (t.start == 0 && t.finish == 0) {
+			continue // never started
+		}
+		end := t.finish
+		if end == 0 {
+			end = now.Unix()
+		}
+		sp := spans[j.block]
+		if sp == nil {
+			spans[j.block] = &span{begin, end}
+			continue
+		}
+		if begin < sp.first {
+			sp.first = begin
+		}
+		if end > sp.last {
+			sp.last = end
+		}
+	}
+
+	durations := make(map[string]int64, len(blocks))
+	for _, b := range blocks {
+		if sp := spans[b.Name]; sp != nil && sp.last > sp.first {
+			durations[b.Name] = sp.last - sp.first
+		} else {
+			durations[b.Name] = 0
+		}
+	}
+	return durations
 }
 
 // computeBlastRadius identifies root failures and cascading blocks.
@@ -260,12 +422,46 @@ func computeBlastRadius(blocks []blockTopology) (rootFailures, cascading []strin
 	return rootFailures, cascading
 }
 
-// fetchTopology builds topology by combining pipeline show (v1alpha, block states)
-// with the pipeline YAML (block dependencies, fetched via artifacts).
-func fetchTopology(pipelineID string) (map[string]interface{}, error) {
-	c := client.New()
+const (
+	topologySourceDescribe = "v1alpha+describe_topology"
+	topologySourceLocal    = "v1alpha+local"
+	topologySourceNone     = "v1alpha+none"
 
-	// 1. Get pipeline details (blocks with state/result)
+	noDependencySourceMessage = "block dependencies unavailable: describe_topology returned no blocks and no local pipeline YAML matched; blocks are shown without dependency edges"
+)
+
+// topologyData is the assembled topology before rendering.
+type topologyData struct {
+	blocks []blockTopology
+	source string
+}
+
+// fetchTopology renders the topology for 'pipeline topology' and
+// 'blast-radius'. When no dependency source was found it says so in
+// "warning" instead of passing edge-less blocks off as the real graph.
+func fetchTopology(pipelineID string) (map[string]interface{}, error) {
+	td, err := loadTopology(client.New(), pipelineID)
+	if err != nil {
+		return nil, err
+	}
+	result := map[string]interface{}{
+		"pipeline_id": pipelineID,
+		"blocks":      td.blocks,
+		"total":       len(td.blocks),
+		"source":      td.source,
+	}
+	if td.source == topologySourceNone && len(td.blocks) > 0 {
+		result["warning"] = noDependencySourceMessage
+	}
+	return result, nil
+}
+
+// loadTopology combines the detailed pipeline (block state, result, job ids)
+// with the block dependencies. Dependencies come from describe_topology, which
+// serves the pipeline's stored definition with implicit dependencies already
+// made explicit. The local .semaphore YAML is only a fallback for when that
+// call fails, since it reads the working tree and not the pipeline's commit.
+func loadTopology(c *client.Client, pipelineID string) (*topologyData, error) {
 	params := url.Values{}
 	params.Set("detailed", "true")
 	pplResp, err := c.ListWithParams("pipelines/"+pipelineID, params)
@@ -278,107 +474,97 @@ func fetchTopology(pipelineID string) (map[string]interface{}, error) {
 
 	var pplData struct {
 		Pipeline struct {
-			PplID        string `json:"ppl_id"`
-			Name         string `json:"name"`
-			YAMLFile     string `json:"yaml_file_name"`
-			WorkingDir   string `json:"working_directory"`
-			ProjectID    string `json:"project_id"`
-			WfID         string `json:"wf_id"`
-			CommitSHA    string `json:"commit_sha"`
+			YAMLFile   string `json:"yaml_file_name"`
+			WorkingDir string `json:"working_directory"`
 		} `json:"pipeline"`
 		Blocks []struct {
 			Name   string `json:"name"`
 			State  string `json:"state"`
 			Result string `json:"result"`
+			Jobs   []struct {
+				JobID string `json:"job_id"`
+			} `json:"jobs"`
 		} `json:"blocks"`
 	}
 	if err := json.Unmarshal(pplResp.Body, &pplData); err != nil {
 		return nil, fmt.Errorf("failed to parse pipeline: %w", err)
 	}
 
-	// Build block state map
-	blockStates := map[string]struct{ State, Result string }{}
-	for _, b := range pplData.Blocks {
-		blockStates[b.Name] = struct{ State, Result string }{b.State, b.Result}
-	}
-
-	// 2. Try to get YAML from artifacts (job logs contain the YAML path)
-	//    Simplest: fetch the YAML via the workflow's artifact
-	yamlFile := pplData.Pipeline.YAMLFile
-	if yamlFile == "" {
-		yamlFile = "semaphore.yml"
-	}
-	workingDir := pplData.Pipeline.WorkingDir
-	if workingDir == "" {
-		workingDir = ".semaphore"
-	}
-	artifactPath := fmt.Sprintf("%s/%s", workingDir, yamlFile)
-
-	// Try fetching YAML from workflow artifacts
-	wfID := pplData.Pipeline.WfID
-	var yamlDeps map[string][]string // block name → dependencies
-	yamlSource := "none"
-
-	if wfID != "" {
-		artParams := url.Values{}
-		artParams.Set("scope", "workflows")
-		artParams.Set("scope_id", wfID)
-		artParams.Set("path", artifactPath)
-		artResp, err := c.ListWithParams("artifacts/signed_url", artParams)
-		if err == nil && artResp.StatusCode == 200 {
-			var artData struct {
-				URL string `json:"url"`
-			}
-			if json.Unmarshal(artResp.Body, &artData) == nil && artData.URL != "" {
-				yamlResp, err := c.GetExternal(artData.URL)
-				if err == nil && yamlResp.StatusCode == 200 {
-					yamlDeps = parseYAMLDependencies(yamlResp.Body)
-					yamlSource = "artifact"
-				}
-			}
+	source := topologySourceNone
+	deps := describeTopologyDeps(c, pipelineID)
+	if deps != nil {
+		source = topologySourceDescribe
+	} else {
+		yamlFile := pplData.Pipeline.YAMLFile
+		if yamlFile == "" {
+			yamlFile = "semaphore.yml"
+		}
+		workingDir := pplData.Pipeline.WorkingDir
+		if workingDir == "" {
+			workingDir = ".semaphore"
+		}
+		if local := localPipelineDeps(workingDir, yamlFile); local != nil {
+			deps = local
+			source = topologySourceLocal
 		}
 	}
 
-	// 3. Fallback: the pipeline definition isn't a job artifact, so the fetch
-	//    above usually misses. When run from the repo (the common case), read
-	//    the pipeline YAML straight off disk — that's where the block
-	//    dependencies actually live.
-	if yamlDeps == nil {
-		if deps := localPipelineDeps(workingDir, yamlFile); deps != nil {
-			yamlDeps = deps
-			yamlSource = "local"
-		}
-	}
-
-	if yamlDeps == nil {
-		// No dependency source available — return blocks without edges
-		// (critical path / blast radius degrade to per-block, not a chain).
-		yamlDeps = map[string][]string{}
-	}
-
-	// Build topology result
 	blocks := make([]blockTopology, 0, len(pplData.Blocks))
 	for _, b := range pplData.Blocks {
 		bt := blockTopology{
 			Name:         b.Name,
 			State:        b.State,
 			Result:       b.Result,
-			Dependencies: yamlDeps[b.Name],
+			Dependencies: deps[b.Name],
 		}
 		if bt.Dependencies == nil {
 			bt.Dependencies = []string{}
 		}
+		for _, j := range b.Jobs {
+			if j.JobID != "" {
+				bt.jobIDs = append(bt.jobIDs, j.JobID)
+			}
+		}
 		blocks = append(blocks, bt)
 	}
+	return &topologyData{blocks: blocks, source: source}, nil
+}
 
-	result := map[string]interface{}{
-		"pipeline_id": pipelineID,
-		"blocks":      blocks,
-		"total":       len(blocks),
-		"source":      "v1alpha+" + yamlSource,
+// describeTopologyDeps reads block dependencies from
+// GET pipelines/<id>/describe_topology, which returns [{name, jobs,
+// dependencies}] per block. Returns nil when the call fails or lists no
+// blocks (for example a pipeline whose definition is not stored yet).
+func describeTopologyDeps(c *client.Client, pipelineID string) map[string][]string {
+	resp, err := c.Get("pipelines", pipelineID+"/describe_topology")
+	if err != nil || resp.StatusCode != 200 {
+		return nil
 	}
-
-	return result, nil
+	type topoBlock struct {
+		Name         string   `json:"name"`
+		Dependencies []string `json:"dependencies"`
+	}
+	var blocks []topoBlock
+	if json.Unmarshal(resp.Body, &blocks) != nil {
+		// Tolerate a {"blocks": [...]} envelope as well.
+		var wrapped struct {
+			Blocks []topoBlock `json:"blocks"`
+		}
+		if json.Unmarshal(resp.Body, &wrapped) != nil {
+			return nil
+		}
+		blocks = wrapped.Blocks
+	}
+	if len(blocks) == 0 {
+		return nil
+	}
+	deps := make(map[string][]string, len(blocks))
+	for _, b := range blocks {
+		if b.Dependencies == nil {
+			b.Dependencies = []string{}
+		}
+		deps[b.Name] = b.Dependencies
+	}
+	return deps
 }
 
 // parseYAMLDependencies extracts block dependency info from a Semaphore pipeline YAML.
@@ -398,11 +584,25 @@ func parseYAMLDependencies(yamlContent []byte) map[string][]string {
 		return nil
 	}
 
-	deps := map[string][]string{}
+	// Semaphore's rule: when no block declares dependencies, blocks run in
+	// order, each depending on the one before it. Otherwise a missing
+	// dependencies field means none.
+	implicit := true
 	for _, b := range pipeline.Blocks {
 		if b.Dependencies != nil {
+			implicit = false
+			break
+		}
+	}
+
+	deps := map[string][]string{}
+	for i, b := range pipeline.Blocks {
+		switch {
+		case b.Dependencies != nil:
 			deps[b.Name] = b.Dependencies
-		} else {
+		case implicit && i > 0:
+			deps[b.Name] = []string{pipeline.Blocks[i-1].Name}
+		default:
 			deps[b.Name] = []string{}
 		}
 	}

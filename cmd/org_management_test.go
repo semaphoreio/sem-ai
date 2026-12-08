@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/semaphoreio/sem-ai/pkg/client"
@@ -47,18 +48,21 @@ func apiMock(t *testing.T, handler http.HandlerFunc) (reqs *[]capturedReq, stdou
 	resetOrgMgmtFlags()
 
 	var recorded []capturedReq
+	var mu sync.Mutex // handlers run concurrently when a command fans out requests
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		var parsed map[string]any
 		if len(bytes.TrimSpace(body)) > 0 {
 			_ = json.Unmarshal(body, &parsed)
 		}
+		mu.Lock()
 		recorded = append(recorded, capturedReq{
 			Method: r.Method,
 			Path:   r.URL.Path,
 			Query:  r.URL.Query(),
 			Body:   parsed,
 		})
+		mu.Unlock()
 		r.Body = io.NopCloser(bytes.NewReader(body)) // restore for the handler
 		handler(w, r)
 	}))
