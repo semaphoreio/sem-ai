@@ -441,3 +441,190 @@ func TestFetchBlockDurations_RunningAndNeverStartedJobs(t *testing.T) {
 		t.Errorf("durations = %v, want %v", got, want)
 	}
 }
+
+// ---- blast-radius dependency source ----
+
+func failedBuildPipeline() map[string]any {
+	ppl := reportedPipeline()
+	blocks := ppl["blocks"].([]map[string]any)
+	blocks[1]["result"] = "failed"   // Build
+	blocks[3]["result"] = "canceled" // Test
+	blocks[4]["result"] = "canceled" // Deploy
+	return ppl
+}
+
+func TestBlastRadius_ReportsSourceInBothOutputs(t *testing.T) {
+	for _, block := range []string{"", "Build"} {
+		emptyCwd(t)
+		_, out, _ := apiMock(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v1alpha/pipelines/ppl-1":
+				writeJSON(w, 200, failedBuildPipeline())
+			case "/api/v1alpha/pipelines/ppl-1/describe_topology":
+				writeJSON(w, 200, reportedTopology())
+			default:
+				writeJSON(w, 404, map[string]any{"message": "not found"})
+			}
+		})
+		blastRadiusBlockFlag = block
+		if err := blastRadiusCmd.RunE(blastRadiusCmd, []string{"ppl-1"}); err != nil {
+			t.Fatal(err)
+		}
+		blastRadiusBlockFlag = ""
+		var res struct {
+			Source        string   `json:"source"`
+			Warning       string   `json:"warning"`
+			Affected      []string `json:"affected_blocks"`
+			AffectedCount int      `json:"affected_count"`
+		}
+		_ = json.Unmarshal(out.Bytes(), &res)
+		if res.Source != topologySourceDescribe || res.Warning != "" {
+			t.Errorf("block=%q source/warning = %q/%q", block, res.Source, res.Warning)
+		}
+		if block == "Build" && !reflect.DeepEqual(res.Affected, []string{"Test", "Deploy"}) {
+			t.Errorf("affected = %v, want [Test Deploy]", res.Affected)
+		}
+	}
+}
+
+func TestBlastRadius_NoDependencySource_Fails(t *testing.T) {
+	for _, block := range []string{"", "Build"} {
+		emptyCwd(t)
+		_, out, errb := apiMock(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v1alpha/pipelines/ppl-1":
+				writeJSON(w, 200, failedBuildPipeline())
+			default:
+				writeJSON(w, 404, map[string]any{"message": "not found"})
+			}
+		})
+		blastRadiusBlockFlag = block
+		err := blastRadiusCmd.RunE(blastRadiusCmd, []string{"ppl-1"})
+		blastRadiusBlockFlag = ""
+		if err == nil {
+			t.Fatalf("block=%q: expected an error without a dependency source", block)
+		}
+		if out.Len() != 0 {
+			t.Errorf("stdout should be empty, got %s", out)
+		}
+		if !strings.Contains(errb.String(), "no_dependency_source") {
+			t.Errorf("stderr = %s, want no_dependency_source", errb)
+		}
+	}
+}
+
+func TestBlastRadius_LocalYAMLFallback_SaysWorkingTree(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".semaphore"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	yml := "version: v1.0\nblocks:\n  - name: Lint\n    dependencies: []\n  - name: Build\n    dependencies: []\n  - name: Docs\n    dependencies: []\n  - name: Test\n    dependencies: [Build]\n  - name: Deploy\n    dependencies: [Test]\n"
+	if err := os.WriteFile(filepath.Join(dir, ".semaphore", "semaphore.yml"), []byte(yml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	_, out, _ := apiMock(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1alpha/pipelines/ppl-1":
+			writeJSON(w, 200, failedBuildPipeline())
+		case "/api/v1alpha/pipelines/ppl-1/describe_topology":
+			writeJSON(w, 403, map[string]any{"message": "forbidden"})
+		default:
+			writeJSON(w, 404, map[string]any{"message": "not found"})
+		}
+	})
+	blastRadiusBlockFlag = ""
+	if err := blastRadiusCmd.RunE(blastRadiusCmd, []string{"ppl-1"}); err != nil {
+		t.Fatal(err)
+	}
+	var res struct {
+		Source    string   `json:"source"`
+		Warning   string   `json:"warning"`
+		Cascading []string `json:"cascading"`
+	}
+	_ = json.Unmarshal(out.Bytes(), &res)
+	if res.Source != topologySourceLocal || !reflect.DeepEqual(res.Cascading, []string{"Test", "Deploy"}) {
+		t.Errorf("source/cascading = %q/%v", res.Source, res.Cascading)
+	}
+	for _, want := range []string{"working tree", "HTTP 403"} {
+		if !strings.Contains(res.Warning, want) {
+			t.Errorf("warning %q should contain %q", res.Warning, want)
+		}
+	}
+}
+
+func TestDescribeTopologyFailureReasonSurfaces(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		want   string
+	}{
+		{"forbidden", 403, "HTTP 403"},
+		{"server error", 503, "HTTP 503"},
+		{"empty list", 200, "returned no blocks"},
+	} {
+		for _, cmdName := range []string{"critical-path", "blast-radius", "topology"} {
+			t.Run(tc.name+"/"+cmdName, func(t *testing.T) {
+				emptyCwd(t)
+				_, out, errb := apiMock(t, func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/api/v1alpha/pipelines/ppl-1":
+						writeJSON(w, 200, failedBuildPipeline())
+					case "/api/v1alpha/pipelines/ppl-1/describe_topology":
+						if tc.status == 200 {
+							writeJSON(w, 200, []map[string]any{})
+						} else {
+							writeJSON(w, tc.status, map[string]any{"message": "x"})
+						}
+					default:
+						writeJSON(w, 404, map[string]any{"message": "not found"})
+					}
+				})
+				blastRadiusBlockFlag = ""
+				var err error
+				switch cmdName {
+				case "critical-path":
+					err = criticalPathCmd.RunE(criticalPathCmd, []string{"ppl-1"})
+				case "blast-radius":
+					err = blastRadiusCmd.RunE(blastRadiusCmd, []string{"ppl-1"})
+				default:
+					err = pipelineTopologyCmd.RunE(pipelineTopologyCmd, []string{"ppl-1"})
+				}
+				text := errb.String()
+				if cmdName == "topology" {
+					// topology still lists blocks and carries the reason in its warning.
+					if err != nil {
+						t.Fatal(err)
+					}
+					text = out.String()
+				} else if err == nil {
+					t.Fatal("expected a failure")
+				}
+				if !strings.Contains(text, tc.want) {
+					t.Errorf("output %s should contain %q", text, tc.want)
+				}
+			})
+		}
+	}
+}
+
+func TestDescribeTopology_IgnoresBlocksEnvelope(t *testing.T) {
+	emptyCwd(t)
+	apiMock(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1alpha/pipelines/ppl-1":
+			writeJSON(w, 200, reportedPipeline())
+		case "/api/v1alpha/pipelines/ppl-1/describe_topology":
+			writeJSON(w, 200, map[string]any{"blocks": reportedTopology()})
+		default:
+			writeJSON(w, 404, map[string]any{"message": "not found"})
+		}
+	})
+	topo, err := fetchTopology("ppl-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if topo["source"] != topologySourceNone {
+		t.Errorf("source = %v, want %s (envelope is not a supported shape)", topo["source"], topologySourceNone)
+	}
+}

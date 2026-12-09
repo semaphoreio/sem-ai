@@ -76,7 +76,7 @@ command fails instead of guessing.`,
 		}
 
 		if td.source == topologySourceNone {
-			err := fmt.Errorf("%s", noDependencySourceMessage)
+			err := fmt.Errorf("%s", td.noSourceError())
 			output.Error("no_dependency_source", err.Error(), 1)
 			return err
 		}
@@ -105,6 +105,13 @@ command fails instead of guessing.`,
 			result["weighted_by"] = "block_count"
 			result["warning"] = "job timings unavailable; longest chain is by block count, not time"
 		}
+		if td.warning != "" {
+			if w, ok := result["warning"].(string); ok {
+				result["warning"] = w + "; " + td.warning
+			} else {
+				result["warning"] = td.warning
+			}
+		}
 		output.Result(result)
 		return nil
 	},
@@ -125,13 +132,18 @@ var blastRadiusCmd = &cobra.Command{
 			return fmt.Errorf("not configured; run 'sem-ai connect' first")
 		}
 
-		topo, err := fetchTopology(args[0])
+		td, err := loadTopology(client.New(), args[0])
 		if err != nil {
 			output.Error("api_error", err.Error(), 1)
 			return err
 		}
+		if len(td.blocks) > 0 && td.source == topologySourceNone {
+			err := fmt.Errorf("%s", td.noSourceError())
+			output.Error("no_dependency_source", err.Error(), 1)
+			return err
+		}
 
-		blocksTyped := topoBlocksFromMap(topo)
+		blocksTyped := td.blocks
 		blockMap := map[string]*blockTopology{}
 		for i := range blocksTyped {
 			blockMap[blocksTyped[i].Name] = &blocksTyped[i]
@@ -162,12 +174,17 @@ var blastRadiusCmd = &cobra.Command{
 				}
 			}
 
-			output.Result(map[string]any{
+			res := map[string]any{
 				"pipeline_id":     args[0],
 				"source_block":    blastRadiusBlockFlag,
 				"affected_blocks": affected,
 				"affected_count":  len(affected),
-			})
+				"source":          td.source,
+			}
+			if td.warning != "" {
+				res["warning"] = td.warning
+			}
+			output.Result(res)
 			return nil
 		}
 
@@ -178,14 +195,19 @@ var blastRadiusCmd = &cobra.Command{
 			cascading = []string{}
 		}
 
-		output.Result(map[string]any{
+		res := map[string]any{
 			"pipeline_id":     args[0],
 			"root_failures":   rootFailures,
 			"cascading":       cascading,
 			"total_blocks":    len(blockMap),
 			"total_failed":    len(rootFailures),
 			"total_cascading": len(cascading),
-		})
+			"source":          td.source,
+		}
+		if td.warning != "" {
+			res["warning"] = td.warning
+		}
+		output.Result(res)
 		return nil
 	},
 }
@@ -427,17 +449,33 @@ const (
 	topologySourceLocal    = "v1alpha+local"
 	topologySourceNone     = "v1alpha+none"
 
-	noDependencySourceMessage = "block dependencies unavailable: describe_topology returned no blocks and no local pipeline YAML matched; blocks are shown without dependency edges"
+	// blocksWithoutEdgesNote is appended where blocks are still listed.
+	blocksWithoutEdgesNote = "blocks are shown without dependency edges"
 )
 
 // topologyData is the assembled topology before rendering.
 type topologyData struct {
 	blocks []blockTopology
 	source string
+	// describeReason is why describe_topology gave no dependencies (HTTP
+	// status, request error, or an empty answer). Empty when it was used.
+	describeReason string
+	// warning is set when the dependencies come from the local working tree.
+	warning string
+}
+
+// noSourceError is the message when no dependency source exists. It keeps
+// why describe_topology failed so a 403 or a 5xx is not reported as "no data".
+func (td *topologyData) noSourceError() string {
+	reason := td.describeReason
+	if reason == "" {
+		reason = "no data"
+	}
+	return "block dependencies unavailable: describe_topology failed (" + reason + ") and no local pipeline YAML matched"
 }
 
 // fetchTopology renders the topology for 'pipeline topology' and
-// 'blast-radius'. When no dependency source was found it says so in
+// 'pipeline topology'. When no dependency source was found it says so in
 // "warning" instead of passing edge-less blocks off as the real graph.
 func fetchTopology(pipelineID string) (map[string]interface{}, error) {
 	td, err := loadTopology(client.New(), pipelineID)
@@ -451,7 +489,9 @@ func fetchTopology(pipelineID string) (map[string]interface{}, error) {
 		"source":      td.source,
 	}
 	if td.source == topologySourceNone && len(td.blocks) > 0 {
-		result["warning"] = noDependencySourceMessage
+		result["warning"] = td.noSourceError() + "; " + blocksWithoutEdgesNote
+	} else if td.warning != "" {
+		result["warning"] = td.warning
 	}
 	return result, nil
 }
@@ -491,7 +531,8 @@ func loadTopology(c *client.Client, pipelineID string) (*topologyData, error) {
 	}
 
 	source := topologySourceNone
-	deps := describeTopologyDeps(c, pipelineID)
+	var warning string
+	deps, reason := describeTopologyDeps(c, pipelineID)
 	if deps != nil {
 		source = topologySourceDescribe
 	} else {
@@ -506,6 +547,7 @@ func loadTopology(c *client.Client, pipelineID string) (*topologyData, error) {
 		if local := localPipelineDeps(workingDir, yamlFile); local != nil {
 			deps = local
 			source = topologySourceLocal
+			warning = fmt.Sprintf("describe_topology failed (%s); dependencies read from the local working tree (%s), which may be a different commit than the pipeline's", reason, filepath.Join(workingDir, yamlFile))
 		}
 	}
 
@@ -527,44 +569,40 @@ func loadTopology(c *client.Client, pipelineID string) (*topologyData, error) {
 		}
 		blocks = append(blocks, bt)
 	}
-	return &topologyData{blocks: blocks, source: source}, nil
+	return &topologyData{blocks: blocks, source: source, describeReason: reason, warning: warning}, nil
 }
 
 // describeTopologyDeps reads block dependencies from
-// GET pipelines/<id>/describe_topology, which returns [{name, jobs,
-// dependencies}] per block. Returns nil when the call fails or lists no
-// blocks (for example a pipeline whose definition is not stored yet).
-func describeTopologyDeps(c *client.Client, pipelineID string) map[string][]string {
+// GET pipelines/<id>/describe_topology, which returns a bare array of
+// {name, jobs, dependencies} per block. When it returns nil deps, reason says
+// why: a request error, the HTTP status (403, 5xx, ...), an unreadable body,
+// or an empty block list (for example a definition that is not stored yet).
+func describeTopologyDeps(c *client.Client, pipelineID string) (deps map[string][]string, reason string) {
 	resp, err := c.Get("pipelines", pipelineID+"/describe_topology")
-	if err != nil || resp.StatusCode != 200 {
-		return nil
+	if err != nil {
+		return nil, "request error: " + err.Error()
 	}
-	type topoBlock struct {
+	if resp.StatusCode != 200 {
+		return nil, fmt.Sprintf("HTTP %d", resp.StatusCode)
+	}
+	var blocks []struct {
 		Name         string   `json:"name"`
 		Dependencies []string `json:"dependencies"`
 	}
-	var blocks []topoBlock
-	if json.Unmarshal(resp.Body, &blocks) != nil {
-		// Tolerate a {"blocks": [...]} envelope as well.
-		var wrapped struct {
-			Blocks []topoBlock `json:"blocks"`
-		}
-		if json.Unmarshal(resp.Body, &wrapped) != nil {
-			return nil
-		}
-		blocks = wrapped.Blocks
+	if err := json.Unmarshal(resp.Body, &blocks); err != nil {
+		return nil, "unreadable response"
 	}
 	if len(blocks) == 0 {
-		return nil
+		return nil, "returned no blocks"
 	}
-	deps := make(map[string][]string, len(blocks))
+	deps = make(map[string][]string, len(blocks))
 	for _, b := range blocks {
 		if b.Dependencies == nil {
 			b.Dependencies = []string{}
 		}
 		deps[b.Name] = b.Dependencies
 	}
-	return deps
+	return deps, ""
 }
 
 // parseYAMLDependencies extracts block dependency info from a Semaphore pipeline YAML.
