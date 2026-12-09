@@ -49,7 +49,7 @@ blocks:
 		{Name: "Test", Dependencies: deps["Test"]},
 		{Name: "Deploy", Dependencies: deps["Deploy"]},
 	}
-	if got := computeCriticalPath(blocks); len(got) != 3 {
+	if got := computeCriticalPath(blocks, nil); len(got) != 3 {
 		t.Errorf("critical path = %v, want 3 blocks (Build->Test->Deploy)", got)
 	}
 
@@ -152,7 +152,7 @@ func TestCriticalPathLinear(t *testing.T) {
 		{Name: "B", Dependencies: []string{"A"}},
 		{Name: "C", Dependencies: []string{"B"}},
 		{Name: "D", Dependencies: []string{"C"}},
-	})
+	}, nil)
 	if len(path) != 4 {
 		t.Fatalf("got length %d, want 4; path = %v", len(path), path)
 	}
@@ -169,7 +169,7 @@ func TestCriticalPathDiamond(t *testing.T) {
 		{Name: "Left", Dependencies: []string{"Root"}},
 		{Name: "Right", Dependencies: []string{"Root"}},
 		{Name: "Merge", Dependencies: []string{"Left", "Right"}},
-	})
+	}, nil)
 	if len(path) != 3 {
 		t.Errorf("diamond path length = %d, want 3; path = %v", len(path), path)
 	}
@@ -183,7 +183,7 @@ func TestCriticalPathIsolated(t *testing.T) {
 		{Name: "A", Dependencies: []string{}},
 		{Name: "B", Dependencies: []string{}},
 		{Name: "C", Dependencies: []string{}},
-	})
+	}, nil)
 	if len(path) != 1 {
 		t.Errorf("isolated blocks should have depth 1, got %d", len(path))
 	}
@@ -192,7 +192,7 @@ func TestCriticalPathIsolated(t *testing.T) {
 func TestCriticalPathSingle(t *testing.T) {
 	path := computeCriticalPath([]blockTopology{
 		{Name: "Only", Dependencies: []string{}},
-	})
+	}, nil)
 	if len(path) != 1 || path[0] != "Only" {
 		t.Errorf("got %v, want [Only]", path)
 	}
@@ -205,14 +205,14 @@ func TestCriticalPathLongVsShort(t *testing.T) {
 		{Name: "C", Dependencies: []string{"B"}},
 		{Name: "D", Dependencies: []string{"C"}},
 		{Name: "E", Dependencies: []string{"A"}}, // short branch
-	})
+	}, nil)
 	if len(path) != 4 {
 		t.Errorf("should pick long branch (4), got %d; path = %v", len(path), path)
 	}
 }
 
 func TestCriticalPathEmpty(t *testing.T) {
-	path := computeCriticalPath([]blockTopology{})
+	path := computeCriticalPath([]blockTopology{}, nil)
 	if len(path) != 0 {
 		t.Errorf("empty input should return empty path, got %v", path)
 	}
