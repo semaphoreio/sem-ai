@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -164,12 +165,14 @@ var testboxWarmupCmd = &cobra.Command{
 			return fmt.Errorf("empty SSH key")
 		}
 
-		keyFile := fmt.Sprintf("/tmp/.sem-testbox-%s.key", jobID)
+		keyFile := testboxKeyFile(jobID)
 		if err := os.WriteFile(keyFile, []byte(sshKey.Key), 0600); err != nil {
 			c.PostAction("jobs", jobID, "stop", nil)
 			output.Error("testbox_error", fmt.Sprintf("could not write SSH key file: %s", err), 1)
 			return err
 		}
+		// Clear any stale known_hosts entry for this ID before first connect.
+		os.Remove(testboxKnownHostsFile(jobID))
 
 		sshPort := findSSHPort(job)
 
@@ -235,14 +238,56 @@ func findSSHPort(job jobStatus) int {
 	return 0
 }
 
-var testboxRunID string
+func fetchRunningTestbox(c *client.Client, id string) (jobStatus, int, error) {
+	resp, err := c.Get("jobs", id)
+	if err != nil {
+		output.Error("api_error", err.Error(), 1)
+		return jobStatus{}, 0, err
+	}
+	if resp.StatusCode != 200 {
+		output.Error("api_error", fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(resp.Body)), resp.StatusCode)
+		return jobStatus{}, 0, fmt.Errorf("API returned %d", resp.StatusCode)
+	}
+
+	var job jobStatus
+	if err := json.Unmarshal(resp.Body, &job); err != nil {
+		output.Error("parse_error", err.Error(), 1)
+		return jobStatus{}, 0, err
+	}
+
+	if job.Status.State != "RUNNING" {
+		output.Error("testbox_error", fmt.Sprintf("testbox is not running (state: %s)", job.Status.State), 1)
+		return jobStatus{}, 0, fmt.Errorf("testbox not running")
+	}
+
+	sshPort := findSSHPort(job)
+	if sshPort == 0 || job.Status.Agent.IP == "" {
+		output.Error("testbox_error", "testbox SSH endpoint is not available yet", 1)
+		return jobStatus{}, 0, fmt.Errorf("testbox SSH endpoint unavailable")
+	}
+
+	return job, sshPort, nil
+}
+
+var (
+	testboxRunID          string
+	testboxRunNoGitignore bool
+	testboxRunExcludes    []string
+)
 
 var testboxRunCmd = &cobra.Command{
 	Use:   "run <command>",
 	Short: "Sync local changes and run a command in the testbox",
-	Args:  cobra.MinimumNArgs(1),
+	Long: `Syncs the current working directory to the testbox via rsync and runs the given
+command over SSH.
+
+By default, sync excludes .git/, respects .gitignore rules, and unconditionally
+blocks common secret/credential files (.env*, *.pem, *.key, *.p12, *.pfx,
+id_rsa*, id_ed25519*, id_ecdsa*, .aws/, .ssh/, .npmrc, .netrc, .pypirc).
+Template files (.env.example, .env.sample, .env.template) remain allowed.`,
+	Args: cobra.MinimumNArgs(1),
 	Example: `  sem-ai testbox run --id <testbox-id> "go test ./..."
-  sem-ai testbox run --id <testbox-id> "make build"`,
+  sem-ai testbox run --id <testbox-id> --exclude dist/ "make build"`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if testboxRunID == "" {
 			output.Error("invalid_args", "--id is required (testbox ID from warmup)", 1)
@@ -250,69 +295,64 @@ var testboxRunCmd = &cobra.Command{
 		}
 
 		c := client.New()
-
-		// Get job status for SSH info
-		resp, err := c.Get("jobs", testboxRunID)
+		job, sshPort, err := fetchRunningTestbox(c, testboxRunID)
 		if err != nil {
-			output.Error("api_error", err.Error(), 1)
 			return err
 		}
 
-		var job struct {
-			Status struct {
-				State string `json:"state"`
-				Agent struct {
-					IP    string `json:"ip"`
-					Ports []struct {
-						Name   string `json:"name"`
-						Number int    `json:"number"`
-					} `json:"ports"`
-				} `json:"agent"`
-			} `json:"status"`
-		}
-		json.Unmarshal(resp.Body, &job)
-
-		if job.Status.State != "RUNNING" {
-			output.Error("testbox_error", fmt.Sprintf("testbox is not running (state: %s)", job.Status.State), 1)
-			return fmt.Errorf("testbox not running")
+		keyFile := testboxKeyFile(testboxRunID)
+		knownHostsFile := testboxKnownHostsFile(testboxRunID)
+		if err := ensureTestboxKnownHostsFile(knownHostsFile); err != nil {
+			output.Error("testbox_error", fmt.Sprintf("could not prepare SSH known_hosts file: %s", err), 1)
+			return err
 		}
 
-		sshPort := 0
-		for _, p := range job.Status.Agent.Ports {
-			if p.Name == "ssh" {
-				sshPort = p.Number
-			}
+		syncOpts := testboxSyncOptions{
+			NoGitignore:   testboxRunNoGitignore,
+			ExtraExcludes: testboxRunExcludes,
 		}
 
-		keyFile := fmt.Sprintf("/tmp/.sem-testbox-%s.key", testboxRunID)
+		if sensitive := scanSensitivePaths("."); len(sensitive) > 0 {
+			fmt.Fprintln(os.Stderr, formatSensitiveExclusionWarning(sensitive))
+		}
+
+		if syncOpts.NoGitignore {
+			fmt.Fprintf(os.Stderr, "Syncing local changes (.git/ and sensitive files excluded)...\n")
+		} else {
+			fmt.Fprintf(os.Stderr, "Syncing local changes (.git/, .gitignore, and sensitive files excluded)...\n")
+		}
 
 		// 1. Rsync local changes
-		rsyncArgs := []string{
-			"-az", "--delete", "--checksum",
-			"-e", fmt.Sprintf("ssh -i %s -p %d -o StrictHostKeyChecking=no -o IdentitiesOnly=yes", keyFile, sshPort),
+		rsyncArgs := buildTestboxRsyncArgs(
 			"./",
 			fmt.Sprintf("semaphore@%s:~/code/", job.Status.Agent.IP),
-		}
+			keyFile,
+			knownHostsFile,
+			sshPort,
+			syncOpts,
+		)
 
-		fmt.Fprintf(os.Stderr, "Syncing local changes...\n")
+		var rsyncStdout bytes.Buffer
 		rsyncCmd := exec.Command("rsync", rsyncArgs...)
+		rsyncCmd.Stdout = &rsyncStdout
 		rsyncCmd.Stderr = os.Stderr
 		if err := rsyncCmd.Run(); err != nil {
 			output.Error("sync_error", fmt.Sprintf("rsync failed: %s", err), 1)
 			return err
 		}
 
+		if stats, ok := parseRsyncStats(rsyncStdout.String()); ok {
+			fmt.Fprintln(os.Stderr, formatRsyncSummary(stats))
+		}
+
 		// 2. Execute command via SSH (touch activity file to reset idle timer)
 		userCmd := args[0]
-		sshArgs := []string{
-			"-i", keyFile,
-			"-p", fmt.Sprintf("%d", sshPort),
-			"-o", "StrictHostKeyChecking=no",
-			"-o", "IdentitiesOnly=yes",
+		sshArgs := append(
+			testboxSSHCommonArgs(keyFile, knownHostsFile, sshPort),
 			"-t",
 			fmt.Sprintf("semaphore@%s", job.Status.Agent.IP),
 			fmt.Sprintf("touch /tmp/.testbox-activity && cd ~/code && %s", userCmd),
-		}
+		)
 
 		sshCmd := exec.Command("ssh", sshArgs...)
 		sshCmd.Stdin = os.Stdin
@@ -336,49 +376,24 @@ var testboxSSHCmd = &cobra.Command{
 		}
 
 		c := client.New()
-		resp, err := c.Get("jobs", testboxSSHID)
+		job, sshPort, err := fetchRunningTestbox(c, testboxSSHID)
 		if err != nil {
-			output.Error("api_error", err.Error(), 1)
 			return err
 		}
 
-		var job struct {
-			Status struct {
-				State string `json:"state"`
-				Agent struct {
-					IP    string `json:"ip"`
-					Ports []struct {
-						Name   string `json:"name"`
-						Number int    `json:"number"`
-					} `json:"ports"`
-				} `json:"agent"`
-			} `json:"status"`
-		}
-		json.Unmarshal(resp.Body, &job)
-
-		if job.Status.State != "RUNNING" {
-			output.Error("testbox_error", fmt.Sprintf("testbox not running (state: %s)", job.Status.State), 1)
-			return fmt.Errorf("testbox not running")
+		keyFile := testboxKeyFile(testboxSSHID)
+		knownHostsFile := testboxKnownHostsFile(testboxSSHID)
+		if err := ensureTestboxKnownHostsFile(knownHostsFile); err != nil {
+			output.Error("testbox_error", fmt.Sprintf("could not prepare SSH known_hosts file: %s", err), 1)
+			return err
 		}
 
-		sshPort := 0
-		for _, p := range job.Status.Agent.Ports {
-			if p.Name == "ssh" {
-				sshPort = p.Number
-			}
-		}
-
-		keyFile := fmt.Sprintf("/tmp/.sem-testbox-%s.key", testboxSSHID)
-
-		sshArgs := []string{
-			"-i", keyFile,
-			"-p", fmt.Sprintf("%d", sshPort),
-			"-o", "StrictHostKeyChecking=no",
-			"-o", "IdentitiesOnly=yes",
+		sshArgs := append(
+			testboxSSHCommonArgs(keyFile, knownHostsFile, sshPort),
 			"-t",
 			fmt.Sprintf("semaphore@%s", job.Status.Agent.IP),
 			"bash /tmp/ssh_jump_point",
-		}
+		)
 
 		sshCmd := exec.Command("ssh", sshArgs...)
 		sshCmd.Stdin = os.Stdin
@@ -512,7 +527,8 @@ func pollJobStopped(c *client.Client, id string, timeout time.Duration) (state, 
 }
 
 func removeTestboxKeyFile(id string) {
-	os.Remove(fmt.Sprintf("/tmp/.sem-testbox-%s.key", id))
+	os.Remove(testboxKeyFile(id))
+	os.Remove(testboxKnownHostsFile(id))
 }
 
 // testboxJobEntry decodes the fields of a job list entry that `testbox list`
@@ -686,6 +702,8 @@ func init() {
 	testboxWarmupCmd.Flags().DurationVar(&testboxWarmupDurationFlag, "duration", 30*time.Minute, "max session duration")
 
 	testboxRunCmd.Flags().StringVar(&testboxRunID, "id", "", "testbox ID (from warmup)")
+	testboxRunCmd.Flags().StringArrayVar(&testboxRunExcludes, "exclude", nil, "additional rsync exclude pattern (repeatable)")
+	testboxRunCmd.Flags().BoolVar(&testboxRunNoGitignore, "no-gitignore", false, "do not apply .gitignore rules during sync (.git/ and sensitive files remain excluded)")
 	testboxSSHCmd.Flags().StringVar(&testboxSSHID, "id", "", "testbox ID")
 	testboxStopCmd.Flags().StringVar(&testboxStopID, "id", "", "testbox ID")
 	testboxStopCmd.Flags().DurationVar(&testboxStopTimeoutFlag, "timeout", 15*time.Second, "how long to wait for the job to confirm it stopped")
