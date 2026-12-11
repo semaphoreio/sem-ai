@@ -220,6 +220,12 @@ token immediately stops working everywhere it is used (CI secrets, scripts,
 other machines). To authenticate with an existing token instead, use
 'sem-ai connect <host> <token>'.
 
+Without --org, the organizations you belong to are saved as contexts that use
+the new token. A context that already holds a different token keeps it unless
+that organization's host rejects it as revoked; such a token is only ever sent
+to the host it is already saved for. If the organizations cannot be listed,
+existing org contexts are left as they are until the next sign-in.
+
 With --org, a first organization is created after sign-in, for new accounts
 only (skipped with a note when an existing account signs in). The create API
 does not return the new org's host, so pass it with --org-host; that context
@@ -316,17 +322,35 @@ is then made active.`,
 func finishSignin(tok *tokenResp, host, orgName, orgHost string, orgc *http.Client, orgBaseURL string, w io.Writer) error {
 	saveHost := host
 	if tok.Host != "" {
-		saveHost = tok.Host
+		// The server-supplied host becomes a context name and config key, so it
+		// is validated like every user-supplied host.
+		// It must also be the account host of the deployment the user signed
+		// in to: the account context is written there and org contexts are
+		// derived from it, so any other host (another domain, or a sibling org
+		// host) could overwrite a context the user already has.
+		if err := validateHost("host returned by the server", tok.Host); err != nil {
+			fmt.Fprintf(w, "Ignoring the host returned by the server (%s); saving the token for %q.\n", err, host)
+		} else if tok.Host != host && tok.Host != "me."+domainFromAccountHost(host) {
+			fmt.Fprintf(w, "Ignoring the host returned by the server (%q is not the account host for %q); saving the token for %q.\n", tok.Host, host, host)
+		} else {
+			saveHost = tok.Host
+		}
 	}
 
-	// No org requested: save the account context and report it.
+	// No org requested: save the account token, then discover the organizations
+	// the user belongs to and activate one, so the next API call targets a real
+	// org host instead of the account host (me.<domain>), which 401s every
+	// org-scoped endpoint.
 	if orgName == "" {
-		return saveSigninContext(saveHost, tok.Token, tok.TokenAction)
+		return finishAccountSignin(saveHost, tok.Token, tok.TokenAction, w)
 	}
 
 	if tok.TokenAction == "rotated" {
 		fmt.Fprintf(w, "Signed in to an existing account; skipping organization creation (--org %s). Create organizations from the web app.\n", orgName)
-		return saveSigninContext(saveHost, tok.Token, tok.TokenAction)
+		// The token was reset, so org contexts holding the old one are dead:
+		// run the same discovery as a plain sign-in, which refreshes them and
+		// activates an org instead of leaving the account host active.
+		return finishAccountSignin(saveHost, tok.Token, tok.TokenAction, w)
 	}
 
 	// Optional first-org creation. Save the account context silently first,
@@ -648,6 +672,282 @@ func createFirstOrg(httpc *http.Client, baseURL, token, name, orgHost string, w 
 		"organization":    org.Username,
 	})
 	return nil
+}
+
+// userOrg mirrors one element of the account-level GET
+// /api/v1alpha/organizations response (the authenticated user's own orgs).
+// `username` is the org subdomain; the org's context host is
+// "<username>.<domain>".
+type userOrg struct {
+	OrganizationID string `json:"organization_id"`
+	Name           string `json:"name"`
+	Username       string `json:"username"`
+	CreatedAt      string `json:"created_at"`
+}
+
+// finishAccountSignin runs after a no-`--org` sign-in. It saves the account
+// token, lists the organizations the user belongs to, writes a context per org
+// (host "<org_username>.<domain>", reusing the account token), and activates
+// one so the very next API call hits a real org host instead of the account
+// host (me.<domain>), which 401s every org-scoped endpoint. Org discovery is a
+// convenience: if it fails, the sign-in still succeeds with the account context
+// saved and a clear pointer to `connect`/`context switch`.
+func finishAccountSignin(accountHost, token, tokenAction string, w io.Writer) error {
+	// The account context's token as it was before this sign-in overwrites it.
+	// After a reset it is the token that just died, so an org context holding
+	// exactly this token is this account's own and is replaced without asking
+	// the server (which may still accept it from its auth cache).
+	prevAccountToken := viper.GetString(fmt.Sprintf("contexts.%s.auth.token", contextNameForHost(accountHost)))
+	if tokenAction != "rotated" || prevAccountToken == token {
+		prevAccountToken = ""
+	}
+
+	orgs, err := listUserOrgs(accountHost, token)
+	if err != nil {
+		// Sign-in itself succeeded; don't fail the command. Save the account
+		// context (active) as a fallback and tell the user how to reach an org.
+		fmt.Fprintf(w, "Signed in, but could not list your organizations: %s\n", err)
+		fmt.Fprintf(w, "Your token is saved. Reach an org with `sem-ai connect <org-host> <token>` or `sem-ai context switch`.\n")
+		return saveSigninContext(accountHost, token, tokenAction)
+	}
+
+	if len(orgs) == 0 {
+		fmt.Fprintf(w, "Signed in. You are not a member of any organization yet - create one in the web app, or run `sem-ai signin --org <name> --org-host <org-host>`.\n")
+		return saveSigninContext(accountHost, token, tokenAction)
+	}
+
+	domain := domainFromAccountHost(accountHost)
+
+	// Drop orgs whose derived host is not a bare hostname. The username comes
+	// from the server and becomes a host, a context name and a config key, so
+	// it is validated like every user-supplied host.
+	valid := make([]userOrg, 0, len(orgs))
+	for _, o := range orgs {
+		if !orgUsernameRe.MatchString(o.Username) {
+			fmt.Fprintf(w, "Skipping organization %q: not a valid organization name (expected one lowercase DNS label)\n", o.Username)
+			continue
+		}
+		if err := validateHost("organization host", o.Username+"."+domain); err != nil {
+			fmt.Fprintf(w, "Skipping organization %q: %s\n", o.Username, err)
+			continue
+		}
+		valid = append(valid, o)
+	}
+	if len(valid) == 0 {
+		fmt.Fprintf(w, "Signed in, but none of your organizations could be saved. Reach an org with `sem-ai connect <org-host> <token>`.\n")
+		return saveSigninContext(accountHost, token, tokenAction)
+	}
+	orgs = valid
+
+	// Keep the account context in the file (not active) as the token's home,
+	// mirroring the --org create path; the chosen org context is activated below.
+	if _, err := writeContext(accountHost, token, false); err != nil {
+		output.Error("config_error", fmt.Sprintf("failed to write config: %s", err), 1)
+		return err
+	}
+
+	// Re-signin vs first-time: read the active context BEFORE writing any org
+	// context. If it already points at one of this account's orgs, this is a
+	// re-signin (lost token / new machine): refresh every org's token but leave
+	// the active org exactly where the user had it, never silently retargeting
+	// the CLI to the newest-created org. Only a first-time signin (no active org
+	// context yet) auto-activates one, and then the most recently created.
+	existingActive := viper.GetString("active-context")
+	orgContextNames := make(map[string]bool, len(orgs))
+	for _, o := range orgs {
+		orgContextNames[contextNameForHost(o.Username+"."+domain)] = true
+	}
+	autoActivate := !orgContextNames[existingActive]
+
+	// Decide first which org contexts get the new token, then pick the context
+	// to activate among those only: activating a context that kept another
+	// account's token would act as that account.
+	type plan struct {
+		org     userOrg
+		host    string
+		name    string
+		foreign bool
+		keep    bool
+	}
+	plans := make([]plan, 0, len(orgs))
+	for _, o := range orgs {
+		host := o.Username + "." + domain
+		name := contextNameForHost(host)
+		stored := viper.GetString(fmt.Sprintf("contexts.%s.auth.token", name))
+		storedHost := viper.GetString(fmt.Sprintf("contexts.%s.host", name))
+		// A different token already stored here is replaced when it is the
+		// account token this sign-in just reset (no check needed), or when its
+		// own org host rejects it: a token revoked by an earlier sign-in (even
+		// one whose org listing failed) is refreshed, while a live token (a
+		// service account, a token added with `connect`, another user's
+		// sign-in) is kept. The token is only ever sent to the host it is
+		// already stored for, and a context pointing at another host is kept
+		// without asking anyone.
+		foreign := stored != "" && stored != token
+		keep := foreign && stored != prevAccountToken && (storedHost != host || !probeTokenRejected(host, stored))
+		plans = append(plans, plan{org: o, host: host, name: name, foreign: foreign, keep: keep})
+	}
+
+	var active userOrg
+	haveActive := false
+	if autoActivate {
+		var candidates []userOrg
+		for _, p := range plans {
+			if !p.keep {
+				candidates = append(candidates, p.org)
+			}
+		}
+		if len(candidates) > 0 {
+			active, haveActive = mostRecentOrg(candidates), true
+		}
+	}
+
+	written := make([]map[string]string, 0, len(orgs))
+	var activeHost, activeName string
+
+	for _, p := range plans {
+		// Refresh the token for every org context (expected on re-auth), but only
+		// flip active-context when this is a first-time signin.
+		makeActive := haveActive && p.org.Username == active.Username
+		var err error
+		if p.keep {
+			fmt.Fprintf(w, "Kept the existing token in context %q (the server still accepts it, or it could not be checked); replace it with `sem-ai connect %s <token>` if needed.\n", p.name, p.host)
+		} else {
+			if p.foreign {
+				fmt.Fprintf(w, "Replaced the token in context %q: it was revoked or deactivated.\n", p.name)
+			}
+			_, err = writeContext(p.host, token, makeActive)
+		}
+		if err != nil {
+			output.Error("config_error", fmt.Sprintf("signed in, but saving org context %q failed: %s", p.host, err), 1)
+			return err
+		}
+		if makeActive || (!autoActivate && p.name == existingActive) {
+			activeHost, activeName = p.host, p.name
+		}
+		entry := map[string]string{
+			"host":            p.host,
+			"context":         p.name,
+			"organization":    p.org.Username,
+			"organization_id": p.org.OrganizationID,
+		}
+		if p.keep {
+			entry["token"] = "kept_existing"
+		}
+		written = append(written, entry)
+	}
+
+	if autoActivate && !haveActive {
+		// Every org context kept another account's token, so none can be
+		// activated: fall back to the account context, which holds this token.
+		name, err := writeContext(accountHost, token, true)
+		if err != nil {
+			output.Error("config_error", fmt.Sprintf("failed to write config: %s", err), 1)
+			return err
+		}
+		activeHost, activeName = accountHost, name
+	}
+
+	switch {
+	case autoActivate && !haveActive:
+		fmt.Fprintf(w, "Signed in. No organization context could take this token, so the account context %q is active; switch with `sem-ai context switch <name>`.\n", activeName)
+	case !autoActivate:
+		fmt.Fprintf(w, "Signed in. Left your active context %q unchanged (%d organizations available); switch with `sem-ai context switch <name>`.\n", activeName, len(orgs))
+	case len(orgs) > 1:
+		fmt.Fprintf(w, "Signed in. Activated %q (%d organizations available); switch with `sem-ai context switch <name>`.\n", activeHost, len(orgs))
+	default:
+		fmt.Fprintf(w, "Signed in. Activated %q.\n", activeHost)
+	}
+
+	res := map[string]any{
+		"status":        "signed_in",
+		"host":          activeHost,
+		"context":       activeName,
+		"organizations": written,
+	}
+	if tokenAction != "" {
+		res["token_action"] = tokenAction
+	}
+	output.Result(res)
+	return nil
+}
+
+// orgUsernameRe matches what the server allows as an organization username
+// that is also a valid DNS label: one label, lowercase. A dotted username
+// would let the server name a context on any other domain.
+var orgUsernameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// probeHTTPClient sends the revoked-token probes: one request each, no retries,
+// short timeout. A variable so tests can swap the transport.
+var probeHTTPClient = &http.Client{Timeout: 10 * time.Second}
+
+// probeTokenRejected reports true only when host rejects the token with HTTP
+// 401. Any other answer, including a transport error, counts as alive, so an
+// unreachable server never causes a token to be overwritten. host must be the
+// host the token is already stored for: the token is never sent anywhere else.
+// The server may still accept a revoked token for a few minutes (it caches
+// authentication), in which case the token is kept until the next sign-in.
+func probeTokenRejected(host, token string) bool {
+	req, err := http.NewRequest("GET", "https://"+host+"/api/v1alpha/organizations", nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Authorization", "Token "+token)
+	req.Header.Set("User-Agent", client.UserAgent)
+	resp, err := probeHTTPClient.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+	return resp.StatusCode == http.StatusUnauthorized
+}
+
+// listUserOrgs fetches the authenticated user's organizations from the
+// account-level GET /api/v1alpha/organizations endpoint, using the same
+// pkg/client machinery as the rest of the CLI. Returns a non-nil error on a
+// transport failure or any non-200 status.
+func listUserOrgs(accountHost, token string) ([]userOrg, error) {
+	c := client.NewWithConfig(token, accountHost)
+	resp, err := c.List("organizations")
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(resp.Body)))
+	}
+	var orgs []userOrg
+	if err := json.Unmarshal(resp.Body, &orgs); err != nil {
+		return nil, fmt.Errorf("invalid organizations response: %w", err)
+	}
+	return orgs, nil
+}
+
+// domainFromAccountHost derives the deployment domain from the account host,
+// which is "me.<domain>". Falls back to stripping the first DNS label if the
+// host does not start with "me.".
+func domainFromAccountHost(host string) string {
+	if strings.HasPrefix(host, "me.") {
+		return strings.TrimPrefix(host, "me.")
+	}
+	if i := strings.Index(host, "."); i >= 0 {
+		return host[i+1:]
+	}
+	return host
+}
+
+// mostRecentOrg picks the org to activate when the user has several: the most
+// recently created. created_at is an ISO8601 UTC string, so lexical comparison
+// matches chronological order. Ties (or absent timestamps) go to the
+// lexically smallest username, so the choice does not depend on API order.
+func mostRecentOrg(orgs []userOrg) userOrg {
+	active := orgs[0]
+	for _, o := range orgs[1:] {
+		if o.CreatedAt > active.CreatedAt || (o.CreatedAt == active.CreatedAt && o.Username < active.Username) {
+			active = o
+		}
+	}
+	return active
 }
 
 // contextNameForHost returns the context name a host maps to.
