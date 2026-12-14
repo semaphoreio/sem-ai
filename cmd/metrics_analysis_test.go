@@ -110,6 +110,11 @@ func TestClassifyRightsize(t *testing.T) {
 		{"median exactly 90 not cpu bound", 10, 95, 90, 0.5, "ok"},
 		{"median 90.01 cpu bound", 10, 95, 90.01, 0.5, "cpu_bound"},
 		{"low cpu but memory heavy is ok", 10, 20, 10, 0.8, "ok"},
+		{"mem 0.89 not bound", 10, 60, 50, 0.89, "ok"},
+		{"mem 0.90 bound", 10, 60, 50, 0.90, "mem_bound"},
+		{"mem bound beats nothing else low cpu", 10, 20, 10, 0.95, "mem_bound"},
+		{"cpu and mem bound", 10, 99, 95, 0.95, "cpu_mem_bound"},
+		{"mem 0.90 with too few runs", 4, 60, 50, 0.95, "too_few_runs"},
 	}
 	for _, c := range cases {
 		if got := classifyRightsize(c.runs, c.cpuMax, c.cpuMed, c.mm); got != c.want {
@@ -298,7 +303,7 @@ func TestSummarizeJob(t *testing.T) {
 		DiskReadBytes: mib, DiskWriteBytes: mib, RxBytes: mib,
 	}}
 	s := summarizeJob(j)
-	if *s.CPUAvg != 25 || *s.CPUP95 != 55.56 || *s.MemPeakPct != 45.67 || *s.MemMaxMB != 2 || *s.DiskMB != 2 || *s.NetMB != 1 {
+	if *s.CPUAvg != 25 || *s.CPUP95 != 55.56 || *s.MemPeakPct != 45.67 || *s.MemMaxMiB != 2 || *s.DiskMiB != 2 || *s.NetMiB != 1 {
 		t.Fatalf("got %+v", s)
 	}
 	if s := summarizeJob(apiJob{JobName: "x", DurationS: 5}); s.CPUP95 != nil || s.CPUAvg != nil {
@@ -312,7 +317,7 @@ func TestJobVerdict(t *testing.T) {
 		{Text: "make test", DurationMs: 9000, MemMaxBytes: 500 * mib},
 	}}
 	v := jobVerdict(m)
-	if !strings.Contains(v, "'make test' took 9s (90% of command time)") || !strings.Contains(v, "peak memory 500 MB") {
+	if !strings.Contains(v, "'make test' took 9s (90% of command time)") || !strings.Contains(v, "peak memory 500 MiB") {
 		t.Fatalf("got %q", v)
 	}
 	m.State = "running"
@@ -341,5 +346,32 @@ func TestFmtDur(t *testing.T) {
 	}
 	if fmtDeltaS(-41) != "-41s" || fmtDeltaS(130) != "+2m10s" {
 		t.Error("fmtDeltaS")
+	}
+}
+
+func TestRightsizeRows_MemoryVerdicts(t *testing.T) {
+	var rows []apiJobRow
+	for i := 0; i < 5; i++ {
+		d := "2026-12-0" + string(rune('1'+i))
+		rows = append(rows, jr("mem", "m1-standard-4", 4, d, 20, 0.95))
+		rows = append(rows, jr("both", "m1-standard-4", 4, d, 99, 0.92))
+		rows = append(rows, jr("edge", "m1-standard-4", 4, d, 20, 0.89))
+	}
+	out, _ := rightsizeRows(rows, 20)
+	by := map[string]rightsizeRow{}
+	for _, r := range out {
+		by[r.JobName] = r
+	}
+	if by["mem"].Verdict != "memory-bound, one size up" || by["mem"].Suggest != "m1-standard-8" {
+		t.Errorf("mem: %+v", by["mem"])
+	}
+	if by["both"].Verdict != "cpu and memory bound, one size up" {
+		t.Errorf("both: %+v", by["both"])
+	}
+	if by["edge"].Verdict != "ok" {
+		t.Errorf("0.89 must not trigger: %+v", by["edge"])
+	}
+	if got := rightsizeVerdict(out); got != "1 is memory-bound, 1 is CPU and memory bound" {
+		t.Errorf("verdict %q", got)
 	}
 }

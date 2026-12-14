@@ -177,9 +177,9 @@ type jobSummary struct {
 	CPUP95     *float64 `json:"cpu_p95,omitempty"`
 	CPUAvg     *float64 `json:"cpu_avg,omitempty"`
 	MemPeakPct *float64 `json:"mem_peak_pct,omitempty"`
-	MemMaxMB   *float64 `json:"mem_max_mb,omitempty"`
-	DiskMB     *float64 `json:"disk_mb,omitempty"`
-	NetMB      *float64 `json:"net_mb,omitempty"`
+	MemMaxMiB  *float64 `json:"mem_max_mib,omitempty"`
+	DiskMiB    *float64 `json:"disk_mib,omitempty"`
+	NetMiB     *float64 `json:"net_mib,omitempty"`
 }
 
 const mib = 1 << 20
@@ -198,9 +198,9 @@ func summarizeJob(j apiJob) jobSummary {
 		s.CPUAvg = ptr2(r.CPUCoreS / (r.Ncpu * j.DurationS) * 100)
 	}
 	s.MemPeakPct = ptr2(r.MemMaxRatio * 100)
-	s.MemMaxMB = ptr2(r.MemMaxBytes / mib)
-	s.DiskMB = ptr2((r.DiskReadBytes + r.DiskWriteBytes) / mib)
-	s.NetMB = ptr2((r.RxBytes + r.TxBytes) / mib)
+	s.MemMaxMiB = ptr2(r.MemMaxBytes / mib)
+	s.DiskMiB = ptr2((r.DiskReadBytes + r.DiskWriteBytes) / mib)
+	s.NetMiB = ptr2((r.RxBytes + r.TxBytes) / mib)
 	return s
 }
 
@@ -210,7 +210,7 @@ type compactCommand struct {
 	DurationS float64 `json:"duration_s"`
 	ExitCode  int     `json:"exit_code"`
 	CPUP95    float64 `json:"cpu_p95"`
-	MemMB     float64 `json:"mem_mb"`
+	MemMiB    float64 `json:"mem_mib"`
 }
 
 func compactCommands(cmds []apiCommand, top int) []compactCommand {
@@ -222,7 +222,7 @@ func compactCommands(cmds []apiCommand, top int) []compactCommand {
 		out = append(out, compactCommand{
 			Idx: c.Idx, Text: truncRunes(c.Text, metricsTextLimit),
 			DurationS: round2(c.DurationMs / 1000), ExitCode: c.ExitCode,
-			CPUP95: round2(c.CPUP95), MemMB: round2(c.MemMaxBytes / mib),
+			CPUP95: round2(c.CPUP95), MemMiB: round2(c.MemMaxBytes / mib),
 		})
 	}
 	return out
@@ -254,7 +254,7 @@ func jobVerdict(m apiJobMetrics) string {
 		v += fmt.Sprintf(" (%.0f%% of command time)", slow.DurationMs/totalMs*100)
 	}
 	if mem.MemMaxBytes > 0 {
-		v += fmt.Sprintf("; peak memory %.0f MB in '%s'", mem.MemMaxBytes/mib, truncRunes(mem.Text, 40))
+		v += fmt.Sprintf("; peak memory %.0f MiB in '%s'", mem.MemMaxBytes/mib, truncRunes(mem.Text, 40))
 	}
 	return prefix + v
 }
@@ -461,15 +461,21 @@ const (
 	cpuLowP95Max     = 30.0
 	memLowRatioMax   = 0.40
 	cpuBoundMedian   = 90.0
+	memBoundRatio    = 0.90
 	rightsizeMinRuns = 5
 )
 
 // classifyRightsize applies the sizing rules. Boundaries are exclusive: a job
-// at exactly 30 / 0.40 / 90 is not flagged.
+// at exactly 30 / 0.40 / 90 is not flagged. Memory at or above 0.90 is the one
+// inclusive bound: a job that close to its limit risks being killed.
 func classifyRightsize(runs int, cpuP95Max, cpuP95Median, memRatioMax float64) string {
 	switch {
 	case runs < rightsizeMinRuns:
 		return "too_few_runs"
+	case memRatioMax >= memBoundRatio && cpuP95Median > cpuBoundMedian:
+		return "cpu_mem_bound"
+	case memRatioMax >= memBoundRatio:
+		return "mem_bound"
 	case cpuP95Max < cpuLowP95Max && memRatioMax < memLowRatioMax:
 		return "oversized"
 	case cpuP95Median > cpuBoundMedian:
@@ -593,8 +599,12 @@ func rightsizeRows(rows []apiJobRow, perGroup int) (out []rightsizeRow, skipped 
 		case "oversized":
 			row.Verdict = "one size down"
 			row.Suggest, row.SuggestSeen = suggestType(k.mt, true, catalog)
-		case "cpu_bound":
-			row.Verdict = "one size up"
+		case "cpu_bound", "mem_bound", "cpu_mem_bound":
+			row.Verdict = map[string]string{
+				"cpu_bound":     "one size up",
+				"mem_bound":     "memory-bound, one size up",
+				"cpu_mem_bound": "cpu and memory bound, one size up",
+			}[cls]
 			row.Suggest, row.SuggestSeen = suggestType(k.mt, false, catalog)
 		default:
 			row.Verdict = "ok"
@@ -605,17 +615,27 @@ func rightsizeRows(rows []apiJobRow, perGroup int) (out []rightsizeRow, skipped 
 }
 
 func rightsizeVerdict(rows []rightsizeRow) string {
-	down, up := 0, 0
+	down, cpu, mem, both := 0, 0, 0, 0
 	for _, r := range rows {
 		switch r.Verdict {
 		case "one size down":
 			down++
 		case "one size up":
-			up++
+			cpu++
+		case "memory-bound, one size up":
+			mem++
+		case "cpu and memory bound, one size up":
+			both++
 		}
 	}
-	if down == 0 && up == 0 {
+	if down+cpu+mem+both == 0 {
 		return "no right-sizing candidates"
+	}
+	isAre := func(n int) string {
+		if n == 1 {
+			return "is"
+		}
+		return "are"
 	}
 	var parts []string
 	if down > 0 {
@@ -625,12 +645,29 @@ func rightsizeVerdict(rows []rightsizeRow) string {
 		}
 		parts = append(parts, fmt.Sprintf("%d %s one size down", down, noun))
 	}
-	if up > 0 {
-		verb := "are"
-		if up == 1 {
-			verb = "is"
-		}
-		parts = append(parts, fmt.Sprintf("%d %s CPU-bound", up, verb))
+	if cpu > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s CPU-bound", cpu, isAre(cpu)))
+	}
+	if mem > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s memory-bound", mem, isAre(mem)))
+	}
+	if both > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s CPU and memory bound", both, isAre(both)))
 	}
 	return strings.Join(parts, ", ")
+}
+
+// rightsizeRank orders verdicts: size-up problems first, then size-down, then ok.
+func rightsizeRank(v string) int {
+	switch v {
+	case "cpu and memory bound, one size up":
+		return 0
+	case "memory-bound, one size up":
+		return 1
+	case "one size up":
+		return 2
+	case "one size down":
+		return 3
+	}
+	return 4
 }

@@ -56,6 +56,14 @@ func metricsFetch(path string, params url.Values) (*client.Response, error) {
 		output.Error("api_error", err.Error(), 1)
 		return nil, err
 	}
+	if resp.StatusCode == 429 {
+		msg := "rate limited, retry later"
+		if d, ok := client.RetryAfter(resp.Headers); ok {
+			msg = fmt.Sprintf("rate limited, retry after %ds", int(d.Seconds()))
+		}
+		output.Error("rate_limited", "HTTP 429: "+msg, 429)
+		return nil, fmt.Errorf("API returned 429")
+	}
 	if resp.StatusCode != 200 {
 		output.Error("api_error", fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(resp.Body)), resp.StatusCode)
 		return nil, fmt.Errorf("API returned %d", resp.StatusCode)
@@ -107,7 +115,11 @@ type jobOutput struct {
 func runMetricsJob(jobID string) error {
 	p := url.Values{}
 	p.Set("sort", mJobSort)
-	p.Set("limit", "500")
+	if mJobRaw {
+		p.Set("limit", strconv.Itoa(mJobTop))
+	} else {
+		p.Set("limit", "500")
+	}
 	resp, err := metricsFetch("metrics/jobs/"+url.PathEscape(jobID), p)
 	if err != nil {
 		return err
@@ -160,6 +172,11 @@ type cmdRowOut struct {
 }
 
 func runMetricsCommands() error {
+	if mCmdLimit < 1 || mCmdLimit > maxCommandsLimit {
+		msg := fmt.Sprintf("--limit must be between 1 and %d", maxCommandsLimit)
+		output.Error("usage_error", msg, 1)
+		return fmt.Errorf("%s", msg)
+	}
 	p := url.Values{}
 	if mCmdJob == "" && mCmdPipeline == "" || mCmdProject != "" {
 		id, err := metricsProject(mCmdProject)
@@ -509,6 +526,9 @@ func runMetricsTrend() error {
 				pts[i].Value = ptr2(*pts[i].Value)
 			}
 		}
+		if len(pts) > maxTrendSeries {
+			pts = pts[len(pts)-maxTrendSeries:]
+		}
 		res.Series = pts
 	}
 	output.Result(res)
@@ -517,7 +537,12 @@ func runMetricsTrend() error {
 
 // ---- metrics rightsize ----
 
-const rightsizeMaxPages = 10
+const (
+	rightsizeMaxPages = 10
+	maxSeriesPoints   = 300 // metrics job --series
+	maxTrendSeries    = 60  // metrics trend --series, most recent days kept
+	maxCommandsLimit  = 100 // metrics commands --limit
+)
 
 func runMetricsRightsize() error {
 	projectID, err := metricsProject(mRSProject)
@@ -559,7 +584,7 @@ func runMetricsRightsize() error {
 	}
 	sort.SliceStable(shown, func(i, j int) bool {
 		if shown[i].Verdict != shown[j].Verdict {
-			return shown[i].Verdict > shown[j].Verdict // "one size up" before "one size down" before "ok"
+			return rightsizeRank(shown[i].Verdict) < rightsizeRank(shown[j].Verdict)
 		}
 		return shown[i].JobName < shown[j].JobName
 	})
@@ -587,12 +612,21 @@ func init() {
 				output.Error("usage_error", "--sort must be one of idx|duration|cpu|mem|disk|net", 1)
 				return fmt.Errorf("invalid --sort")
 			}
+			if mJobSeries < 0 || mJobSeries > maxSeriesPoints {
+				msg := fmt.Sprintf("--series must be between 0 and %d", maxSeriesPoints)
+				output.Error("usage_error", msg, 1)
+				return fmt.Errorf("%s", msg)
+			}
+			if mJobTop < 1 || mJobTop > 500 {
+				output.Error("usage_error", "--top must be between 1 and 500", 1)
+				return fmt.Errorf("invalid --top")
+			}
 			return runMetricsJob(args[0])
 		},
 	}
 	jobC.Flags().IntVar(&mJobTop, "top", 10, "number of commands to show")
 	jobC.Flags().StringVar(&mJobSort, "sort", "duration", "command order: idx|duration|cpu|mem|disk|net")
-	jobC.Flags().IntVar(&mJobSeries, "series", 0, "also fetch the time series with this many points (1-2000, 0 = off)")
+	jobC.Flags().IntVar(&mJobSeries, "series", 0, "also fetch the time series with this many points (1-300, 0 = off)")
 	jobC.Flags().BoolVar(&mJobRaw, "raw", false, "print the API response unchanged")
 
 	cmdsC := &cobra.Command{
@@ -618,7 +652,7 @@ func init() {
 	f.StringVar(&mCmdTo, "to", "", "end: RFC3339 or YYYY-MM-DD")
 	f.StringVar(&mCmdGroupBy, "group-by", "", "key|command|project|job_name|branch|machine_type|day|none (default key)")
 	f.StringVar(&mCmdSort, "sort", "", "total_time|p90|runs|failed|cpu|mem|key")
-	f.IntVar(&mCmdLimit, "limit", 10, "max groups or rows")
+	f.IntVar(&mCmdLimit, "limit", 10, "max groups or rows (1-100)")
 	f.BoolVar(&mCmdRaw, "raw", false, "print the API response unchanged")
 
 	cmpC := &cobra.Command{
@@ -656,7 +690,7 @@ func init() {
 	tf.StringVar(&mTrendBranch, "branch", "", "branch name")
 	tf.StringVar(&mTrendMachine, "machine-type", "", "machine type")
 	tf.IntVar(&mTrendDays, "days", 30, "window in days (max 31 for jobs and commands, 400 for usage metrics)")
-	tf.BoolVar(&mTrendSeries, "series", false, "include the daily values")
+	tf.BoolVar(&mTrendSeries, "series", false, "include the daily values (most recent 60)")
 
 	rsC := &cobra.Command{
 		Use:   "rightsize",

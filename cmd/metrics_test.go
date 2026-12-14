@@ -5,6 +5,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/semaphoreio/sem-ai/pkg/client"
 
 	"github.com/spf13/cobra"
 )
@@ -433,5 +436,96 @@ func TestMetricsToolsExposedViaMCP(t *testing.T) {
 		if !seen[n] {
 			t.Errorf("MCP tool %s missing", n)
 		}
+	}
+}
+
+func TestMetricsJob_SeriesCap(t *testing.T) {
+	reqs := metricsServer(t, map[string]metricsRoute{
+		"/api/v1alpha/metrics/jobs/j1":        {body: jobBody("finished")},
+		"/api/v1alpha/metrics/jobs/j1/series": {body: map[string]any{"t": []int{1}}},
+	})
+	if out, err := executeCobra([]string{"metrics", "job", "j1", "--series", "301"}); err == nil || !strings.Contains(out, "300") {
+		t.Errorf("301 must be rejected: err=%v out=%s", err, out)
+	}
+	if len(*reqs) != 0 {
+		t.Error("rejected call must not hit the API")
+	}
+	if out, err := executeCobra([]string{"metrics", "job", "j1", "--series", "300"}); err != nil {
+		t.Errorf("300 must pass: %v %s", err, out)
+	}
+	if lastReq(t, reqs, "/api/v1alpha/metrics/jobs/j1/series").Query.Get("points") != "300" {
+		t.Error("points=300 expected")
+	}
+}
+
+func TestMetricsJob_RawSendsTopAsLimit(t *testing.T) {
+	reqs := metricsServer(t, map[string]metricsRoute{"/api/v1alpha/metrics/jobs/j1": {body: jobBody("finished")}})
+	if out, err := executeCobra([]string{"metrics", "job", "j1", "--raw", "--top", "3"}); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	if got := lastReq(t, reqs, "/api/v1alpha/metrics/jobs/j1").Query.Get("limit"); got != "3" {
+		t.Errorf("raw limit = %s, want 3", got)
+	}
+	if _, err := executeCobra([]string{"metrics", "job", "j1", "--top", "501"}); err == nil {
+		t.Error("--top 501 must be rejected")
+	}
+}
+
+func TestMetricsCommands_LimitCap(t *testing.T) {
+	reqs := metricsServer(t, map[string]metricsRoute{
+		"/api/v1alpha/metrics/commands": {body: map[string]any{"groups": []any{}}},
+	})
+	if _, err := executeCobra([]string{"metrics", "commands", "--job", "j1", "--raw", "--limit", "101"}); err == nil {
+		t.Error("--limit 101 must be rejected")
+	}
+	if len(*reqs) != 0 {
+		t.Error("rejected call must not hit the API")
+	}
+	if _, err := executeCobra([]string{"metrics", "commands", "--job", "j1", "--raw", "--limit", "100"}); err != nil {
+		t.Errorf("100 must pass: %v", err)
+	}
+}
+
+func TestMetricsTrend_SeriesKeepsMostRecent60(t *testing.T) {
+	var groups []map[string]any
+	for i := 0; i < 80; i++ {
+		d := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, i).Format("2006-01-02")
+		groups = append(groups, map[string]any{"key": d, "runs": 1, "duration_p50_s": 10.0})
+	}
+	metricsServer(t, map[string]metricsRoute{"/api/v1alpha/metrics/usage": {body: map[string]any{"groups": []any{}}},
+		"/api/v1alpha/metrics/jobs": {body: map[string]any{"groups": groups}}})
+	out, err := executeCobra([]string{"metrics", "trend", "--project", "proj-1", "--series"})
+	if err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	if n := strings.Count(out, `"day"`); n != 60 {
+		t.Errorf("series points = %d, want 60", n)
+	}
+	if strings.Contains(out, "2026-10-01") || !strings.Contains(out, "2026-12-19") {
+		t.Errorf("must keep the most recent days:\n%s", out)
+	}
+	if !strings.Contains(out, `"points": 80`) {
+		t.Error("analysis must still use all points")
+	}
+}
+
+func TestMetricsRateLimited(t *testing.T) {
+	prev := client.SleepForTest(func(time.Duration) {})
+	t.Cleanup(func() { client.SleepForTest(prev) })
+	var mu sync.Mutex
+	calls := 0
+	apiMock(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(429)
+	})
+	out, err := executeCobra([]string{"metrics", "job", "j1"})
+	if err == nil || !strings.Contains(out, "rate limited, retry after 7s") || !strings.Contains(out, "429") {
+		t.Errorf("err=%v out=%s", err, out)
+	}
+	if calls != 3 {
+		t.Errorf("calls = %d, want 3", calls)
 	}
 }

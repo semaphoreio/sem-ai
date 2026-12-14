@@ -226,7 +226,7 @@ CPU, memory, disk and network per job and per command. Output is compact JSON wi
 | `metrics trend` | Day a duration, CPU, memory, failure or usage number shifted, e.g. `metrics trend --metric duration --job-name tests` |
 | `metrics rightsize` | Jobs whose machine type looks too big or too small, e.g. `metrics rightsize --days 14 --runs 20` |
 
-`--project` defaults to the current repo's project.
+`--project` defaults to the current repo's project. Sizes are in MiB (`*_mib`). `job --series` is capped at 300 points, `trend --series` shows the 60 most recent days, and a 429 is retried twice honouring `Retry-After` before it is reported.
 
 ### Test intelligence
 
