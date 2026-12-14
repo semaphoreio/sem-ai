@@ -1,6 +1,6 @@
 ---
 name: testbox
-description: Run CI commands against local changes in a real Semaphore environment. Use when the user wants to test code before pushing, run tests in CI env, or iterate fast on fixes — e.g. "run tests", "test before pushing", "try this in CI", "does this pass", "test my changes", "run the build", "check if tests pass", "spin up CI environment".
+description: Run CI commands against local changes in a real Semaphore environment. Use when the user explicitly wants to test code in Semaphore CI before pushing, reproduce a CI-only failure, or spin up a remote CI environment — e.g. "test before pushing", "try this in CI", "run tests in Semaphore", "run this in a testbox", "reproduce in CI", "spin up CI environment". Do not trigger for routine local test or build requests unless the user asks for CI or testbox.
 user-invocable: false
 ---
 
@@ -36,6 +36,8 @@ sem-ai testbox run --id <testbox-id> "npm test"
 
 Each `run` syncs only changed files (rsync checksum), then executes. After first sync, subsequent runs take 1-3 seconds for the sync.
 
+By default, `testbox run` excludes `.git/`, honors `.gitignore` rules, and unconditionally blocks common secret/credential files (`.env*` except `.env.example`/`.env.sample`/`.env.template`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `.aws/`, `.ssh/`, `.npmrc`, `.netrc`, `.pypirc`). A summary of synced files and any excluded sensitive paths is printed to `stderr`. Pass `--exclude <pattern>` (repeatable) to exclude additional paths, or `--no-gitignore` to skip `.gitignore` rules (`.git/` and sensitive files remain excluded).
+
 ### 3. Interactive SSH (optional)
 
 ```bash
@@ -52,9 +54,9 @@ Or let it auto-expire after the duration/idle timeout.
 
 ## Best practices for agents
 
-1. **Warm up immediately** when starting a coding task that involves CI. Don't wait until tests need to run.
+1. **Only warm up and sync when the user wants remote CI execution** (or explicitly asks for a testbox). Do not silently upload a local working tree for routine local test runs.
 2. **Reuse the testbox ID** across multiple `run` commands. Don't create a new testbox per test run.
-3. **Route tests through testbox**, not locally. The CI environment has the correct dependencies, services, and secrets.
+3. **Verify before uploading custom untracked credentials.** Common secret files, `.git/`, and `.gitignore` entries are excluded automatically, but if the workspace contains project-specific untracked secrets, exclude them with `--exclude` or confirm with the user first.
 4. **After tests pass in testbox**, push the code. CI will confirm via the real pipeline.
 5. **Stop the testbox** when the task is complete to avoid unnecessary billing.
 
