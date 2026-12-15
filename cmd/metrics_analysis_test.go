@@ -375,3 +375,18 @@ func TestRightsizeRows_MemoryVerdicts(t *testing.T) {
 		t.Errorf("verdict %q", got)
 	}
 }
+
+func TestErrorTextBounded(t *testing.T) {
+	if got := errorText(404, []byte("<!DOCTYPE html><html>...</html>")); !strings.Contains(got, "not found") || strings.Contains(got, "<") {
+		t.Errorf("HTML 404 must become a hint, got %q", got)
+	}
+	if got := errorText(502, []byte("<html>bad gateway</html>")); strings.Contains(got, "<") {
+		t.Errorf("HTML must not be echoed, got %q", got)
+	}
+	if got := errorText(422, []byte("query too broad: add job_name")); got != "query too broad: add job_name" {
+		t.Errorf("plain messages pass through, got %q", got)
+	}
+	if got := errorText(400, []byte(strings.Repeat("x", 1000))); len([]rune(got)) > maxErrorText {
+		t.Errorf("long bodies are cut, got %d runes", len([]rune(got)))
+	}
+}

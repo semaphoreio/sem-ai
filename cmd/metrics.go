@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/semaphoreio/sem-ai/pkg/client"
@@ -65,10 +66,27 @@ func metricsFetch(path string, params url.Values) (*client.Response, error) {
 		return nil, fmt.Errorf("API returned 429")
 	}
 	if resp.StatusCode != 200 {
-		output.Error("api_error", fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(resp.Body)), resp.StatusCode)
+		output.Error("api_error", fmt.Sprintf("HTTP %d: %s", resp.StatusCode, errorText(resp.StatusCode, resp.Body)), resp.StatusCode)
 		return nil, fmt.Errorf("API returned %d", resp.StatusCode)
 	}
 	return resp, nil
+}
+
+// maxErrorText bounds an error body echoed to the caller.
+const maxErrorText = 300
+
+// errorText keeps API error messages short: the metrics routes answer with
+// one plain line; anything else (an HTML page from a host without the
+// routes) is replaced by a hint instead of being echoed whole.
+func errorText(status int, body []byte) string {
+	s := strings.TrimSpace(string(body))
+	if strings.HasPrefix(s, "<") {
+		if status == 404 {
+			return "not found (job metrics may not be available on this host)"
+		}
+		return "unexpected non-JSON answer"
+	}
+	return truncRunes(s, maxErrorText)
 }
 
 func metricsGetJSON(path string, params url.Values, dst any) error {
