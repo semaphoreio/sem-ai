@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // newTestClient creates a Client that points to the given test server host.
@@ -579,8 +580,8 @@ func TestResponseBodyAndStatus(t *testing.T) {
 
 func TestHTTPMethods(t *testing.T) {
 	tests := []struct {
-		name   string
-		fn     func(c *Client, srv *httptest.Server) (*Response, error)
+		name       string
+		fn         func(c *Client, srv *httptest.Server) (*Response, error)
 		wantMethod string
 	}{
 		{
@@ -817,5 +818,95 @@ func TestListAllReturnsStatusErrorOnNon200(t *testing.T) {
 	}
 	if got, want := err.Error(), `API returned 403: {"message":"forbidden"}`; got != want {
 		t.Errorf("Error() = %q, want unchanged message %q", got, want)
+	}
+}
+
+// ---- 429 / Retry-After ----
+
+func stubSleep(t *testing.T) *[]time.Duration {
+	t.Helper()
+	var slept []time.Duration
+	prev := sleepFn
+	sleepFn = func(d time.Duration) { slept = append(slept, d) }
+	t.Cleanup(func() { sleepFn = prev })
+	return &slept
+}
+
+func TestRetryAfterHonoured(t *testing.T) {
+	slept := stubSleep(t)
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			w.Header().Set("Retry-After", "3")
+			w.WriteHeader(429)
+			return
+		}
+		w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	c := newTestClient(strings.TrimPrefix(srv.URL, "http://"), "tok")
+	resp, err := c.Get("items", "x")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("resp=%v err=%v", resp, err)
+	}
+	if len(*slept) != 1 || (*slept)[0] != 3*time.Second {
+		t.Errorf("slept %v, want [3s]", *slept)
+	}
+}
+
+func TestRetryAfterCappedAndGivesUpAfterTwoRetries(t *testing.T) {
+	slept := stubSleep(t)
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.Header().Set("Retry-After", "120")
+		w.WriteHeader(429)
+		w.Write([]byte("slow down"))
+	}))
+	defer srv.Close()
+	c := newTestClient(strings.TrimPrefix(srv.URL, "http://"), "tok")
+	resp, err := c.Get("items", "x")
+	if err != nil {
+		t.Fatalf("429 must be returned, not an error: %v", err)
+	}
+	if resp.StatusCode != 429 || resp.Headers.Get("Retry-After") != "120" {
+		t.Errorf("got %d", resp.StatusCode)
+	}
+	if calls != 3 {
+		t.Errorf("calls = %d, want 3 (1 + 2 retries)", calls)
+	}
+	if len(*slept) != 2 || (*slept)[0] != 10*time.Second || (*slept)[1] != 10*time.Second {
+		t.Errorf("slept %v, want two capped 10s waits", *slept)
+	}
+}
+
+func TestNon429ErrorNotDelayedByRetryAfter(t *testing.T) {
+	slept := stubSleep(t)
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(404)
+	}))
+	defer srv.Close()
+	c := newTestClient(strings.TrimPrefix(srv.URL, "http://"), "tok")
+	resp, err := c.Get("items", "x")
+	if err != nil || resp.StatusCode != 404 || calls != 1 || len(*slept) != 0 {
+		t.Errorf("resp=%v err=%v calls=%d slept=%v", resp, err, calls, *slept)
+	}
+}
+
+func TestRetryAfterParsing(t *testing.T) {
+	h := http.Header{}
+	if _, ok := RetryAfter(h); ok {
+		t.Error("absent header")
+	}
+	h.Set("Retry-After", "Wed, 21 Oct 2026 07:28:00 GMT")
+	if _, ok := RetryAfter(h); ok {
+		t.Error("date form unsupported")
+	}
+	h.Set("Retry-After", "7")
+	if d, ok := RetryAfter(h); !ok || d != 7*time.Second {
+		t.Errorf("got %v %v", d, ok)
 	}
 }

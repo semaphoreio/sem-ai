@@ -214,6 +214,20 @@ All commands become native MCP tools (`project_list`, `diagnose`, `status`, `bla
 
 All analytics commands accept `--project` (auto-detected from git), `--days`, `--branch`, and `--limit`. `analytics trend` uses `--weeks` instead of `--days`.
 
+### Job metrics
+
+CPU, memory, disk and network per job and per command. Output is compact JSON with a one-line `verdict`.
+
+| Command | Description |
+|---------|-------------|
+| `metrics job <id>` | Summary and top commands of one job; `--series N` adds a time series, `--raw` the full API body |
+| `metrics commands` | Slowest, heaviest or failing commands across runs, e.g. `metrics commands --command "docker push" --match contains` |
+| `metrics compare <id>` | Compare a job with recent runs of the same job and branch, or `--with <other-job-id>` |
+| `metrics trend` | Day a duration, CPU, memory, failure or usage number shifted, e.g. `metrics trend --metric duration --job-name tests` |
+| `metrics rightsize` | Jobs whose machine type looks too big or too small, e.g. `metrics rightsize --days 14 --runs 20` |
+
+`--project` defaults to the current repo's project. Sizes are in MiB (`*_mib`). `job --series` is capped at 300 points, `trend --series` shows the 60 most recent days, and a 429 is retried twice honouring `Retry-After` before it is reported.
+
 ### Test intelligence
 
 | Command | Description |

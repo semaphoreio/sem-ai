@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -69,7 +70,33 @@ const (
 	baseDelay      = 100 * time.Millisecond
 	maxDelay       = 2 * time.Second
 	defaultTimeout = 30 * time.Second
+
+	// A 429 is retried at most this many times, waiting for Retry-After each
+	// time (capped), and is then returned to the caller as-is.
+	maxRateLimitRetries = 2
+	maxRetryAfter       = 10 * time.Second
 )
+
+// sleepFn is time.Sleep, replaceable in tests.
+var sleepFn = time.Sleep
+
+// SleepForTest swaps the retry sleep function and returns the previous one.
+// Test-only seam.
+func SleepForTest(f func(time.Duration)) func(time.Duration) {
+	prev := sleepFn
+	sleepFn = f
+	return prev
+}
+
+// RetryAfter returns the delay named by a Retry-After header in its seconds
+// form, and whether there was one.
+func RetryAfter(h http.Header) (time.Duration, bool) {
+	n, err := strconv.Atoi(strings.TrimSpace(h.Get("Retry-After")))
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return time.Duration(n) * time.Second, true
+}
 
 type Client struct {
 	token      string
@@ -402,15 +429,21 @@ func (c *Client) GetExternal(rawURL string) (*Response, error) {
 
 func (c *Client) doWithRetry(method, u string, body []byte) (*Response, error) {
 	var lastErr error
+	rateLimited := 0
+	var wait time.Duration
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if attempt > 0 {
-			delay := time.Duration(math.Min(
-				float64(baseDelay)*math.Pow(2, float64(attempt-1)),
-				float64(maxDelay),
-			))
+			delay := wait
+			if delay == 0 {
+				delay = time.Duration(math.Min(
+					float64(baseDelay)*math.Pow(2, float64(attempt-1)),
+					float64(maxDelay),
+				))
+			}
 			log.Printf("retry %d/%d after %v", attempt, maxRetries, delay)
-			time.Sleep(delay)
+			sleepFn(delay)
 		}
+		wait = 0
 
 		resp, err := c.do(method, u, body)
 		if err != nil {
@@ -418,8 +451,23 @@ func (c *Client) doWithRetry(method, u string, body []byte) (*Response, error) {
 			continue
 		}
 
-		// Retry on 5xx and 429
-		if resp.StatusCode >= 500 || resp.StatusCode == 429 {
+		if resp.StatusCode == 429 {
+			// Honour Retry-After, retry twice at most, then hand the 429 back
+			// so the caller can report it.
+			if rateLimited >= maxRateLimitRetries {
+				return resp, nil
+			}
+			rateLimited++
+			if d, ok := RetryAfter(resp.Headers); ok {
+				wait = d
+				if wait > maxRetryAfter {
+					wait = maxRetryAfter
+				}
+			}
+			lastErr = fmt.Errorf("HTTP 429: %s", string(resp.Body))
+			continue
+		}
+		if resp.StatusCode >= 500 {
 			lastErr = fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(resp.Body))
 			continue
 		}
