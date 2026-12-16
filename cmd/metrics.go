@@ -116,7 +116,12 @@ func setIf(v url.Values, key, val string) {
 	}
 }
 
-func dayStr(t time.Time) string { return t.UTC().Format("2006-01-02") }
+// fromDays is the RFC 3339 start of a window of n days ending now. It stays a
+// minute short of n days so that, with the server's own "now" a moment later,
+// the window never exceeds the n-day maximum the server enforces.
+func fromDays(n int) string {
+	return time.Now().UTC().Add(-time.Duration(n) * 24 * time.Hour).Add(time.Minute).Format(time.RFC3339)
+}
 
 // ---- metrics job ----
 
@@ -337,7 +342,7 @@ func runMetricsCompare(jobID string) error {
 		base = sideOf(summarizeJob(other.Job))
 		deltas = matchCommandsPairwise(cur.Commands, other.Commands)
 	} else {
-		from := dayStr(time.Now().AddDate(0, 0, -30))
+		from := fromDays(30)
 		rp := url.Values{}
 		rp.Set("project", cur.Job.ProjectID)
 		setIf(rp, "job_name", cur.Job.JobName)
@@ -445,7 +450,7 @@ func runMetricsTrend() error {
 	}
 	p := url.Values{}
 	p.Set("project", projectID)
-	p.Set("from", dayStr(time.Now().AddDate(0, 0, -days)))
+	p.Set("from", fromDays(days))
 	p.Set("group_by", "day")
 	setIf(p, "machine_type", mTrendMachine)
 
@@ -567,6 +572,13 @@ func runMetricsRightsize() error {
 	if err != nil {
 		return err
 	}
+	rsDays := mRSDays
+	if rsDays < 1 {
+		rsDays = 1
+	}
+	if rsDays > 31 {
+		rsDays = 31
+	}
 	var rows []apiJobRow
 	token, truncated := "", false
 	for page := 0; page < rightsizeMaxPages; page++ {
@@ -574,7 +586,7 @@ func runMetricsRightsize() error {
 		p.Set("project", projectID)
 		p.Set("group_by", "none")
 		p.Set("limit", "100")
-		p.Set("from", dayStr(time.Now().AddDate(0, 0, -mRSDays)))
+		p.Set("from", fromDays(rsDays))
 		setIf(p, "page_token", token)
 		var body struct {
 			Rows          []apiJobRow `json:"rows"`
@@ -607,7 +619,7 @@ func runMetricsRightsize() error {
 		return shown[i].JobName < shown[j].JobName
 	})
 	res := map[string]any{
-		"days": mRSDays, "jobs_analyzed": len(all), "skipped_few_runs": skipped,
+		"days": rsDays, "jobs_analyzed": len(all), "skipped_few_runs": skipped,
 		"rows": shown, "verdict": rightsizeVerdict(all),
 	}
 	if truncated {

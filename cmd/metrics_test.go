@@ -288,6 +288,51 @@ func dayGroups(vals ...any) []map[string]any {
 	return out
 }
 
+// windowDays asserts `from` is RFC 3339 (a bare date would start at midnight and
+// overshoot the server's maximum) and returns the window up to now.
+func windowDays(t *testing.T, from string) time.Duration {
+	t.Helper()
+	ts, err := time.Parse(time.RFC3339, from)
+	if err != nil {
+		t.Fatalf("from %q is not RFC 3339: %v", from, err)
+	}
+	return time.Since(ts)
+}
+
+func TestMetricsTrend_WindowStaysWithinServerMax(t *testing.T) {
+	reqs := metricsServer(t, map[string]metricsRoute{
+		"/api/v1alpha/metrics/jobs":  {body: map[string]any{"groups": dayGroups(10, 20)}},
+		"/api/v1alpha/metrics/usage": {body: map[string]any{"groups": []map[string]any{{"key": "2026-12-01", "cpu_util": 10.0}}}},
+	})
+	cases := []struct {
+		args []string
+		path string
+		max  time.Duration
+	}{
+		{[]string{"--days", "31"}, "/api/v1alpha/metrics/jobs", 31 * 24 * time.Hour},
+		{[]string{"--days", "90"}, "/api/v1alpha/metrics/jobs", 31 * 24 * time.Hour},
+		{[]string{"--days", "400", "--metric", "cpu_util"}, "/api/v1alpha/metrics/usage", 400 * 24 * time.Hour},
+		{[]string{"--days", "1"}, "/api/v1alpha/metrics/jobs", 24 * time.Hour},
+	}
+	for _, c := range cases {
+		args := append([]string{"metrics", "trend", "--project", "proj-1"}, c.args...)
+		if out, err := executeCobra(args); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		var from string
+		for _, r := range *reqs {
+			if r.Method == "GET" && r.Path == c.path {
+				from = r.Query.Get("from")
+			}
+		}
+		w := windowDays(t, from)
+		// the server measures to-from with its own now, a moment later
+		if w+5*time.Second > c.max || w < c.max-5*time.Minute {
+			t.Errorf("%v: window %v, want just under %v", c.args, w, c.max)
+		}
+	}
+}
+
 func TestMetricsTrend_JobsRequestAndResult(t *testing.T) {
 	reqs := metricsServer(t, map[string]metricsRoute{
 		"/api/v1alpha/metrics/jobs": {body: map[string]any{"groups": dayGroups(10, 10, nil, 20, 20)}},
@@ -387,6 +432,9 @@ func TestMetricsRightsize_PagesAndVerdict(t *testing.T) {
 		t.Errorf("pages = %d", pages)
 	}
 	first := (*reqs)[1].Query
+	if w := windowDays(t, first.Get("from")); w > 7*24*time.Hour || w < 7*24*time.Hour-5*time.Minute {
+		t.Errorf("rightsize --days 7 window = %v", w)
+	}
 	if first.Get("group_by") != "none" || first.Get("limit") != "100" || first.Get("project") != "proj-uuid" {
 		t.Errorf("query %v", first)
 	}
@@ -527,5 +575,24 @@ func TestMetricsRateLimited(t *testing.T) {
 	}
 	if calls != 3 {
 		t.Errorf("calls = %d, want 3", calls)
+	}
+}
+
+func TestMetricsRightsize_DaysClampedToServerMax(t *testing.T) {
+	reqs, _, _ := apiMock(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1alpha/projects/proj-1" {
+			writeJSON(w, 200, map[string]any{"metadata": map[string]any{"id": "proj-uuid"}})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"rows": []any{}, "more": false})
+	})
+	for _, d := range []string{"31", "90"} {
+		if out, err := executeCobra([]string{"metrics", "rightsize", "--project", "proj-1", "--days", d}); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		w := windowDays(t, (*reqs)[len(*reqs)-1].Query.Get("from"))
+		if w+5*time.Second > 31*24*time.Hour {
+			t.Errorf("--days %s: window %v exceeds 31 days", d, w)
+		}
 	}
 }
